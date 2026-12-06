@@ -34,3 +34,5 @@ non-deployment-directory/*
 
 # Local release artwork
 Github_Card.jpg
+build-apo/
+build2/
