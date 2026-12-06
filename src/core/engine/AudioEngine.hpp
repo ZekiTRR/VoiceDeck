@@ -101,6 +101,9 @@ public:
     bool startApo(std::string& err);
     void stopApo();
     bool apoRunning() const { return apoRunning_.load(std::memory_order_relaxed); }
+    // True only when the worker is actually attached to the APO's shared
+    // session (i.e. audiodg has loaded the APO for the endpoint).
+    bool apoAttached() const { return apoAttached_.load(std::memory_order_relaxed); }
     AppAudioCaptureManager& captureManager() { return captureManager_; }
     const AppAudioCaptureManager& captureManager() const { return captureManager_; }
 
@@ -301,6 +304,7 @@ private:
     std::thread apoThread_;
     std::atomic<bool> apoQuit_{false};
     std::atomic<bool> apoRunning_{false};
+    std::atomic<bool> apoAttached_{false};
     std::unique_ptr<ipc::SharedSession> apoSession_;
     std::unique_ptr<ipc::ApoClient> apoClient_;
     ma_resampler apoRawTo48_{};

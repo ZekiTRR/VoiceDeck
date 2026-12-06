@@ -60,6 +60,10 @@ STDMETHODIMP VoicedeckApo::QueryInterface(REFIID riid, void** ppv) {
         *ppv = static_cast<IAudioProcessingObjectRT*>(this);
     } else if (riid == __uuidof(IAudioProcessingObjectConfiguration)) {
         *ppv = static_cast<IAudioProcessingObjectConfiguration*>(this);
+    } else if (riid == __uuidof(IAudioSystemEffects)) {
+        *ppv = static_cast<IAudioSystemEffects*>(this);
+    } else if (riid == __uuidof(IAudioSystemEffects2)) {
+        *ppv = static_cast<IAudioSystemEffects2*>(this);
     } else {
         return E_NOINTERFACE;
     }
@@ -154,6 +158,22 @@ HRESULT VoicedeckApo::IsOutputFormatSupported(IAudioMediaType* pInputFormat,
 HRESULT VoicedeckApo::GetLatency(HNSTIME* pTime) {
     if (!pTime) return E_POINTER;
     *pTime = 0; // APOs must not report latency; buffering lives outside.
+    return S_OK;
+}
+
+HRESULT VoicedeckApo::GetEffectsList(LPGUID* ppEffectsIds, UINT* pcEffects,
+                                     HANDLE /*event*/) {
+    // Non-real-time call used by the audio enhancements UI. Report this APO as
+    // the single effect it applies. The caller frees the array.
+    if (!ppEffectsIds || !pcEffects) return E_POINTER;
+    *ppEffectsIds = nullptr;
+    *pcEffects = 0;
+
+    GUID* effects = static_cast<GUID*>(CoTaskMemAlloc(sizeof(GUID)));
+    if (!effects) return E_OUTOFMEMORY;
+    *effects = CLSID_VoicedeckApo;
+    *ppEffectsIds = effects;
+    *pcEffects = 1;
     return S_OK;
 }
 

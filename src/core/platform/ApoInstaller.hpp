@@ -20,6 +20,7 @@ struct Info {
     std::wstring dllPath;
     bool dllPresent = false;
     bool protectedAudioDisabled = false;
+    bool enhancementsEnabled = true; // PKEY_AudioEndpoint_Disable_SysFx != 1
     bool hasBackup = false;
     bool hasAudioBackup = false;
     std::vector<std::wstring> availableEndpoints;

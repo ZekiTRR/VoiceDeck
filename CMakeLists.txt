@@ -175,6 +175,9 @@ if(VOICEDECK_ENABLE_APO)
 
     if(MSVC)
         target_compile_options(voicedeck_apo PRIVATE /W3 /permissive- /EHsc /MP)
+        # An embedded manifest makes an APO fail to load in a protected audio
+        # environment (documented WDK requirement).
+        target_link_options(voicedeck_apo PRIVATE /MANIFEST:NO)
         # The APO is loaded into audiodg.exe: do not depend on the VC runtime.
         set_property(TARGET voicedeck_apo PROPERTY MSVC_RUNTIME_LIBRARY
             "MultiThreaded$<$<CONFIG:Debug>:Debug>")

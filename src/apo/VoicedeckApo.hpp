@@ -21,7 +21,7 @@
 //   processedVoice ring --blend--> output (replaces the raw mic when wet)
 //   soundboard ring --add-------> output
 // The worker is woken through a named event only while it is blocked on it.
-class VoicedeckApo final : public CBaseAudioProcessingObject {
+class VoicedeckApo final : public CBaseAudioProcessingObject, public IAudioSystemEffects2 {
 public:
     explicit VoicedeckApo(HRESULT* hr);
     ~VoicedeckApo() override = default;
@@ -44,6 +44,11 @@ public:
                               UINT32 u32NumOutputConnections,
                               APO_CONNECTION_DESCRIPTOR** ppOutputConnections) override;
     STDMETHOD(UnlockForProcess)() override;
+    // IAudioSystemEffects2 (IAudioSystemEffects is a marker interface). The
+    // audio engine only recognizes the DLL as a system-effects APO when this
+    // interface is exposed.
+    STDMETHOD(GetEffectsList)(LPGUID* ppEffectsIds, UINT* pcEffects,
+                              HANDLE event) override;
     STDMETHOD_(void, APOProcess)(UINT32 u32NumInputConnections,
                                  APO_CONNECTION_PROPERTY** ppInputConnections,
                                  UINT32 u32NumOutputConnections,

@@ -199,6 +199,9 @@ struct alignas(64) ControlBlock {
 | Ручная инъекция тона | `tools/apo-tone/` | собрано |
 | APO worker в движке (`startApo`/`stopApo`, тот же `renderBlock`) | `src/core/engine/AudioEngine.*` | собрано |
 | Переключение режима: `Settings`, CLI `mode`, UI-селектор | `settings`, `App`, `web/` | собрано |
+| UAC-поток установки/удаления из UI (`runElevatedAndWait`) | `Elevation`, `UiApp`, `web/` | собрано, требует UAC-теста |
+| Гейт режима по факту регистрации + fallback на кабель | `App::setOutputMode`/`init` | проверено на NOT INSTALLED |
+| Реальный статус подключения `apoAttached` | `AudioEngine` | собрано |
 
 APO реализует весь RT-контракт: `APOProcess` не аллоцирует, не лочит, не читает
 реестр и не бросает исключений; `SetEvent` вызывается только при
@@ -217,14 +220,19 @@ APO реализует весь RT-контракт: `APOProcess` не алло�
   (+ `audiomediatypecrt.lib`), заголовки лежат в `Windows Kits\...\um`.
 - `CBaseAudioProcessingObject` принимает `APO_REG_PROPERTIES*` (см.
   `CRegAPOProperties<N>`).
+- Аудиодвижок признаёт DLL sAPO только при реализации
+  `IAudioSystemEffects` (у нас `IAudioSystemEffects2` + `GetEffectsList`).
+- `PKEY_AudioEndpoint_Disable_SysFx` (`{1da5d803-...},5`) отключает все sAPO;
+  Windows сама ставит 1 после 10 сбоев APO. Установщик бэкапит и сбрасывает его
+  в 0, удаление восстанавливает.
+- APO не должен иметь встроенного манифеста (WDK-требование для protected
+  audio) — `/MANIFEST:NO`.
 
 ### Остаток работ
 
-- UAC-поток установки/удаления APO из интерфейса (сейчас `--apo install` из
-  консоли администратора).
-- Repair после обновлений драйвера по Device Instance Path и UI-статусы
-  регистрации.
-- Подпись APO (WHQL для PPL) и финальное предупреждение о DRM-звуке.
+- Repair после обновлений драйвера по Device Instance Path и расширенные
+  UI-статусы регистрации.
+- Подпись APO (WHQL для PPL).
 - Реальный прогон в `audiodg.exe` + Discord/OBS, тюнинг priming и задержек,
   проверка числа инстансов APO на целевом эндпоинте.
 

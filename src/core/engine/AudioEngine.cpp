@@ -1055,6 +1055,7 @@ void AudioEngine::stopApo() {
     apoQuit_.store(true, std::memory_order_relaxed);
     if (apoThread_.joinable()) apoThread_.join();
     apoRunning_.store(false, std::memory_order_release);
+    apoAttached_.store(false, std::memory_order_relaxed);
     running_.store(false, std::memory_order_relaxed);
 
     if (apoClient_) {
@@ -1213,10 +1214,12 @@ bool AudioEngine::apoAttach(std::wstring& error) {
         return false;
     }
     apoClient_->markRunning();
+    apoAttached_.store(true, std::memory_order_relaxed);
     return true;
 }
 
 void AudioEngine::apoDetach() {
+    apoAttached_.store(false, std::memory_order_relaxed);
     if (apoClient_) apoClient_->detach();
     if (apoSession_) apoSession_->close();
 }

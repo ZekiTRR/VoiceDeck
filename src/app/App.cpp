@@ -1834,6 +1834,7 @@ nlohmann::json App::statusJson() const {
     j["latencyMode"] = engine.latencyMode();
     j["outputMode"] = effectiveOutputMode();
     j["apoRunning"] = engine.apoRunning();
+    j["apoAttached"] = engine.apoAttached();
     {
         const apo::Info info = apoStatus();
         nlohmann::json apoJson;

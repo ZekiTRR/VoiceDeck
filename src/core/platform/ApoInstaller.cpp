@@ -34,6 +34,11 @@ constexpr wchar_t kAudioKey[] =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
 constexpr wchar_t kDisableProtectedAudioDG[] = L"DisableProtectedAudioDG";
 
+// PKEY_AudioEndpoint_Disable_SysFx: 1 disables every sAPO on the endpoint.
+// Windows sets it to 1 by itself after 10 APO failures, so install resets it
+// and uninstall restores the original value.
+constexpr wchar_t kDisableSysFxValue[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
 // PKEY_FX_ModeEffectClsid (MFX): covers both DEFAULT and COMMUNICATIONS on a
 // capture endpoint. EFX is not available for capture; SFX multiplies
 // instances per client stream.
@@ -224,6 +229,10 @@ struct RegValue {
 
 std::wstring fxKey(const std::wstring& captureGuid) {
     return std::wstring(kCaptureKeyBase) + captureGuid + L"\\FxProperties";
+}
+
+std::wstring endpointPropertiesKey(const std::wstring& captureGuid) {
+    return std::wstring(kCaptureKeyBase) + captureGuid + L"\\Properties";
 }
 
 RegValue readValue(HKEY root, const std::wstring& subkey, const std::wstring& name) {
@@ -434,6 +443,8 @@ void printInfo(const Info& info) {
                 info.dllPresent ? "present" : "missing");
     std::printf("Protected audio  : %s\n",
                 info.protectedAudioDisabled ? "disabled (sAPO mode)" : "enabled");
+    std::printf("Enhancements     : %s\n",
+                info.enhancementsEnabled ? "enabled" : "disabled (Disable_SysFx=1)");
     std::printf("Backup           : %s / %s\n",
                 info.hasBackup ? "endpoint saved" : "endpoint none",
                 info.hasAudioBackup ? "audio saved" : "audio none");
@@ -482,6 +493,13 @@ Info query(const std::string& captureDevice) {
     info.protectedAudioDisabled =
         readValue(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG).dwordValue == 1;
     info.hasAudioBackup = fs::exists(audioBackupPath());
+    if (endpoint.found) {
+        const RegValue sysFx = readValue(HKEY_LOCAL_MACHINE,
+                                         endpointPropertiesKey(endpoint.guid),
+                                         kDisableSysFxValue);
+        info.enhancementsEnabled = !(sysFx.present && sysFx.type == REG_DWORD &&
+                                     sysFx.dwordValue == 1);
+    }
 
     if (info.status != Status::Installed && (info.hasBackup || info.hasAudioBackup)) {
         info.status = Status::NeedsRepair;
@@ -524,6 +542,9 @@ int install(const std::string& captureDevice, bool restartService,
         manifest["mfxName"] = narrow(kMfxValue);
         manifest["mfx"] =
             toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue));
+        manifest["disableSysFx"] = toJson(
+            readValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(endpoint.guid),
+                      kDisableSysFxValue));
         if (!writeJson(manifestFile, manifest)) {
             message = "failed to write the registry backup";
             return 4;
@@ -554,6 +575,10 @@ int install(const std::string& captureDevice, bool restartService,
         message = "failed to disable protected audio";
         return 6;
     }
+    // Re-enable audio enhancements (0): the engine skips every sAPO when this
+    // endpoint property is 1, which Windows sets after repeated APO failures.
+    writeDword(HKEY_LOCAL_MACHINE, endpointPropertiesKey(endpoint.guid),
+               kDisableSysFxValue, 0);
 
     if (restartService) restartAudioService();
 
@@ -588,6 +613,10 @@ int uninstall(bool restartService, std::string& message) {
 
         const RegValue original = fromJson(manifest.at("mfx"));
         if (restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid), kMfxValue, original)) {
+            if (manifest.contains("disableSysFx")) {
+                restoreValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(captureGuid),
+                             kDisableSysFxValue, fromJson(manifest.at("disableSysFx")));
+            }
             ++restored;
             std::error_code ec;
             fs::remove(manifestFile, ec);

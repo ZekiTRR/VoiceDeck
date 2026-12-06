@@ -1435,7 +1435,7 @@ function renderSettings(){
   if(apo.busy){
     $("outputNote").textContent="Установка/удаление sAPO… Подтвердите запрос UAC.";
   }else if(S.outputMode==="apo"){
-    $("outputNote").textContent=S.apoRunning
+    $("outputNote").textContent=S.apoAttached
       ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки."
       : "Ожидание sAPO: включите микрофон в приложении-клиенте (Discord/OBS).";
   }else if(apo.installed){

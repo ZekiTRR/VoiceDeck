@@ -78,6 +78,21 @@ int wmain(int argc, wchar_t** argv) {
     factory->Release();
     if (FAILED(hr) || !instance) return fail(L"CreateInstance failed", hr);
 
+    // The audio engine only treats the DLL as a system-effects APO when
+    // IAudioSystemEffects is exposed (IAudioSystemEffects2 here).
+    IAudioSystemEffects2* effects = nullptr;
+    hr = instance->QueryInterface(__uuidof(IAudioSystemEffects2),
+                                  reinterpret_cast<void**>(&effects));
+    bool effectsOk = SUCCEEDED(hr) && effects;
+    if (effectsOk) {
+        LPGUID ids = nullptr;
+        UINT count = 0;
+        hr = effects->GetEffectsList(&ids, &count, nullptr);
+        effectsOk = SUCCEEDED(hr) && count == 1 && ids && IsEqualGUID(ids[0], clsid);
+        CoTaskMemFree(ids);
+        effects->Release();
+    }
+
     IAudioProcessingObjectConfiguration* configuration = nullptr;
     hr = instance->QueryInterface(__uuidof(IAudioProcessingObjectConfiguration),
                                   reinterpret_cast<void**>(&configuration));
@@ -157,7 +172,7 @@ int wmain(int argc, wchar_t** argv) {
         return outProperty.u32BufferFlags;
     };
 
-    bool ok = true;
+    bool ok = effectsOk;
 
     // 1. Plain passthrough.
     ok = ok && runProcess(input, output) == BUFFER_VALID &&
