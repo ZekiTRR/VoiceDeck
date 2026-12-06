@@ -425,7 +425,12 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
         self->lastClockCap_ = capFrames;
         self->lastClockPlay_ = playFrames;
     }
+    self->renderBlock(out, frames);
+}
 
+// Renders one block of the DSP/mixer graph. Device independent: the WASAPI
+// playback callback and the sAPO worker both drive it.
+void AudioEngine::renderBlock(float* out, std::size_t frames) {
     if (frames > kMaxBlockFrames) { // cannot happen with our period config, just in case
         std::memset(out, 0, frames * kChannels * sizeof(float));
         return;
@@ -433,103 +438,103 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
 
     // 1. Apply pending commands (lock-free ring).
     Command cmd;
-    while (self->queue_.popAudio(cmd)) {
+    while (queue_.popAudio(cmd)) {
         switch (cmd.type) {
             case Command::Type::SetBypass:
-                self->bypass_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                bypass_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetDucking:
-                self->ducking_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                ducking_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetAmbient:
-                self->ambientOn_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                ambientOn_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetAmbientPreset:
-                if (cmd.soundId < self->presets_.size() && self->voice_.matchesPreset(int(cmd.soundId))) {
+                if (cmd.soundId < presets_.size() && voice_.matchesPreset(int(cmd.soundId))) {
                     std::shared_ptr<const Sound> clip;
-                    if (cmd.soundId < self->presetAmbients_.size())
-                        clip = self->presetAmbients_[cmd.soundId];
-                    self->ambient_.configure(int(cmd.value), cmd.valueB, std::move(clip));
+                    if (cmd.soundId < presetAmbients_.size())
+                        clip = presetAmbients_[cmd.soundId];
+                    ambient_.configure(int(cmd.value), cmd.valueB, std::move(clip));
                 }
                 break;
             case Command::Type::SetSoundboardMonitor:
-                self->soundboardMonitor_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                soundboardMonitor_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetMonitorVoice:
-                self->monitorVoice_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                monitorVoice_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetSoundFx:
-                self->soundFxSend_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                soundFxSend_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 if (cmd.value == 0.0f) {
-                    self->fxAiControls_.sleeping.store(true, std::memory_order_relaxed);
-                    self->fxAiStage_.notifyWorker();
-                    self->fxSoundTailFrames_ = 0;
-                    self->fxAiTailFrames_ = 0;
-                    self->fxVoice_.resetTail(); // do not resume stale FX tails on re-enable
+                    fxAiControls_.sleeping.store(true, std::memory_order_relaxed);
+                    fxAiStage_.notifyWorker();
+                    fxSoundTailFrames_ = 0;
+                    fxAiTailFrames_ = 0;
+                    fxVoice_.resetTail(); // do not resume stale FX tails on re-enable
                 }
                 break;
             case Command::Type::SetPreset:
-                if (cmd.soundId < self->presets_.size()) {
-                    const VoicePreset& p = self->presets_[cmd.soundId];
-                    self->configureEnhancement(p);
-                    self->configureFxEnhancement(p);
-                    self->voice_.applyPreset(int(cmd.soundId), p);
-                    self->fxVoice_.applyPreset(int(cmd.soundId), p);
+                if (cmd.soundId < presets_.size()) {
+                    const VoicePreset& p = presets_[cmd.soundId];
+                    configureEnhancement(p);
+                    configureFxEnhancement(p);
+                    voice_.applyPreset(int(cmd.soundId), p);
+                    fxVoice_.applyPreset(int(cmd.soundId), p);
                     std::shared_ptr<const Sound> clip;
-                    if (cmd.soundId < self->presetAmbients_.size())
-                        clip = self->presetAmbients_[cmd.soundId];
-                    self->ambient_.configure(p, std::move(clip));
+                    if (cmd.soundId < presetAmbients_.size())
+                        clip = presetAmbients_[cmd.soundId];
+                    ambient_.configure(p, std::move(clip));
                 }
                 break;
             case Command::Type::SetDsp:
-                self->dspOn_.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                dspOn_.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetTransposeOverride:
-                self->voice_.setTransposeOverride(cmd.value, cmd.soundId != 0);
-                self->fxVoice_.setTransposeOverride(cmd.value, cmd.soundId != 0);
+                voice_.setTransposeOverride(cmd.value, cmd.soundId != 0);
+                fxVoice_.setTransposeOverride(cmd.value, cmd.soundId != 0);
                 break;
             case Command::Type::SetFormantOverride:
-                self->voice_.setFormantOverride(cmd.value, cmd.soundId != 0);
-                self->fxVoice_.setFormantOverride(cmd.value, cmd.soundId != 0);
+                voice_.setFormantOverride(cmd.value, cmd.soundId != 0);
+                fxVoice_.setFormantOverride(cmd.value, cmd.soundId != 0);
                 break;
             case Command::Type::SetAi:
-                self->aiControls_.enabled.store(cmd.value != 0.0f, std::memory_order_relaxed);
-                self->fxAiControls_.enabled.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                aiControls_.enabled.store(cmd.value != 0.0f, std::memory_order_relaxed);
+                fxAiControls_.enabled.store(cmd.value != 0.0f, std::memory_order_relaxed);
                 break;
             case Command::Type::SetAiPitch:
-                self->aiControls_.pitchShift.store(cmd.value, std::memory_order_relaxed);
-                self->fxAiControls_.pitchShift.store(cmd.value, std::memory_order_relaxed);
+                aiControls_.pitchShift.store(cmd.value, std::memory_order_relaxed);
+                fxAiControls_.pitchShift.store(cmd.value, std::memory_order_relaxed);
                 break;
             case Command::Type::PreviewSound: {
                 // VoiceMixer only understands PlaySound - convert.
                 Command play = cmd;
                 play.type = Command::Type::PlaySound;
-                self->previewMixer_.applyCommand(play, self->bank_);
+                previewMixer_.applyCommand(play, bank_);
                 break;
             }
             case Command::Type::StopPreview: {
                 Command stopAll;
                 stopAll.type = Command::Type::StopAll;
-                self->previewMixer_.applyCommand(stopAll, self->bank_);
+                previewMixer_.applyCommand(stopAll, bank_);
                 break;
             }
             default:
-                self->mixer_.applyCommand(cmd, self->bank_);
+                mixer_.applyCommand(cmd, bank_);
                 break;
         }
     }
 
     // 2. Mic path with drift correction. Always pulled - even when bypassed -
     //    so the ring keeps draining and meters/ducking stay alive.
-    if (frameCount > self->playbackMaxFrames_.load(std::memory_order_relaxed))
-        self->playbackMaxFrames_.store(frameCount, std::memory_order_relaxed);
-    const std::size_t produced = self->micPath_.pull(self->micRing_, self->micBlock_, frames);
+    if (frames > playbackMaxFrames_.load(std::memory_order_relaxed))
+        playbackMaxFrames_.store(frames, std::memory_order_relaxed);
+    const std::size_t produced = micPath_.pull(micRing_, micBlock_, frames);
     if (produced < frames) {
-        std::memset(self->micBlock_ + produced * kChannels, 0,
+        std::memset(micBlock_ + produced * kChannels, 0,
                     (frames - produced) * kChannels * sizeof(float));
-        self->micUnderruns_.fetch_add(1, std::memory_order_relaxed);
-        self->lastUnderrunFrames_.store(frameCount, std::memory_order_relaxed);
-        self->lastUnderrunFill_.store(self->micPath_.lastFillFrames(),
+        micUnderruns_.fetch_add(1, std::memory_order_relaxed);
+        lastUnderrunFrames_.store(frames, std::memory_order_relaxed);
+        lastUnderrunFill_.store(micPath_.lastFillFrames(),
                                       std::memory_order_relaxed);
     }
 
@@ -538,33 +543,33 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
     //     sleeps; the soundboard and preview keep running. The AI stage keeps
     //     a pre-roll history while asleep.
     {
-        const float thr = self->vadThresholdLinear_.load(std::memory_order_relaxed);
+        const float thr = vadThresholdLinear_.load(std::memory_order_relaxed);
         double sum = 0.0;
         const std::size_t n = frames * kChannels;
-        for (std::size_t i = 0; i < n; ++i) sum += double(self->micBlock_[i]) * double(self->micBlock_[i]);
+        for (std::size_t i = 0; i < n; ++i) sum += double(micBlock_[i]) * double(micBlock_[i]);
         const double rms = std::sqrt(sum / double(n));
         const float wakeThr = thr * 1.58489319f; // +4 dB hysteresis
-        if ((!self->vadSleepState_ && rms >= double(thr)) ||
-            (self->vadSleepState_ && rms > double(wakeThr)))
-            self->vadPhraseActive_ = true;
-        bool sleep = self->vadSleepState_;
+        if ((!vadSleepState_ && rms >= double(thr)) ||
+            (vadSleepState_ && rms > double(wakeThr)))
+            vadPhraseActive_ = true;
+        bool sleep = vadSleepState_;
         if (rms < double(thr)) {
-            self->vadQuietFrames_ += frames;
-            if (!sleep && self->vadQuietFrames_ >= std::uint64_t(kSampleRate) * 3 / 10)
+            vadQuietFrames_ += frames;
+            if (!sleep && vadQuietFrames_ >= std::uint64_t(kSampleRate) * 3 / 10)
                 sleep = true;
         } else {
-            self->vadQuietFrames_ = 0;
+            vadQuietFrames_ = 0;
             if (sleep && rms > double(wakeThr)) sleep = false;
         }
-        if (sleep != self->vadSleepState_) {
-            self->vadSleepState_ = sleep;
-            self->vadWakeGain_ = 0.0f;
-            self->vadSleeping_.store(sleep, std::memory_order_relaxed);
-            self->aiControls_.sleeping.store(sleep, std::memory_order_relaxed);
+        if (sleep != vadSleepState_) {
+            vadSleepState_ = sleep;
+            vadWakeGain_ = 0.0f;
+            vadSleeping_.store(sleep, std::memory_order_relaxed);
+            aiControls_.sleeping.store(sleep, std::memory_order_relaxed);
             if (sleep) {
-                self->vadPhraseActive_ = false;
-                self->voice_.resetTail(); // drop stale reverb/delay tails
-                self->aiStage_.notifyWorker(); // worker drains input/output and resets
+                vadPhraseActive_ = false;
+                voice_.resetTail(); // drop stale reverb/delay tails
+                aiStage_.notifyWorker(); // worker drains input/output and resets
             }
         }
     }
@@ -572,43 +577,43 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
     // 3. Voice path. Enhancement (rumble cut, gate, compressor, timbre) is
     //    engine-level and always applies - same as Voice CTX's studio chain.
     //    The AI stage (optional) and the character chain sit after it.
-    if (!self->bypassEnabled() || self->vadSleepState_) {
+    if (!bypassEnabled() || vadSleepState_) {
         std::memset(out, 0, frames * kChannels * sizeof(float));
-        if (self->vadSleepState_) self->aiStage_.updatePreRoll(self->micBlock_, frames);
+        if (vadSleepState_) aiStage_.updatePreRoll(micBlock_, frames);
     } else {
-        self->processEnhance(self->micBlock_, self->enhBlock_, frames);
+        processEnhance(micBlock_, enhBlock_, frames);
 
-        const float target = self->dspOn_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+        const float target = dspOn_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
         const float k =
             (frames >= kFadeRampFrames) ? 1.0f : (float(frames) / float(kFadeRampFrames));
-        self->dspFade_ += (target - self->dspFade_) * k;
-        if (self->dspFade_ < 0.001f && target == 0.0f) self->dspFade_ = 0.0f;
+        dspFade_ += (target - dspFade_) * k;
+        if (dspFade_ < 0.001f && target == 0.0f) dspFade_ = 0.0f;
 
-        if (self->dspFade_ > 0.001f) {
+        if (dspFade_ > 0.001f) {
             // Stage-2b core: enhanced -> AI (48k -> 16k -> model -> back)
             //            -> character chain.
-            self->aiStage_.processStereo(self->enhBlock_, self->aiBlock_, frames);
-            if (!self->aiControls_.enabled.load(std::memory_order_relaxed) &&
-                self->fxAiControls_.enabled.load(std::memory_order_relaxed))
-                self->fxAiControls_.enabled.store(false, std::memory_order_relaxed);
-            self->voice_.process(self->aiBlock_, self->dspBlock_, frames);
-            const float f = self->dspFade_;
+            aiStage_.processStereo(enhBlock_, aiBlock_, frames);
+            if (!aiControls_.enabled.load(std::memory_order_relaxed) &&
+                fxAiControls_.enabled.load(std::memory_order_relaxed))
+                fxAiControls_.enabled.store(false, std::memory_order_relaxed);
+            voice_.process(aiBlock_, dspBlock_, frames);
+            const float f = dspFade_;
             const float d = 1.0f - f;
-            const float* enh = self->enhBlock_;
-            const float* dsp = self->dspBlock_;
+            const float* enh = enhBlock_;
+            const float* dsp = dspBlock_;
             for (std::size_t i = 0; i < frames * kChannels; ++i) out[i] = enh[i] * d + dsp[i] * f;
         } else {
-            std::memcpy(out, self->enhBlock_, frames * kChannels * sizeof(float));
+            std::memcpy(out, enhBlock_, frames * kChannels * sizeof(float));
         }
     }
 
     // 3b. 10 ms fade-in after a VAD wake (avoids a click on the first block).
-    if (!self->vadSleepState_ && self->vadWakeGain_ < 1.0f) {
+    if (!vadSleepState_ && vadWakeGain_ < 1.0f) {
         const float step = 1.0f / (0.010f * float(kSampleRate));
         for (std::size_t i = 0; i < frames; ++i) {
-            self->vadWakeGain_ = std::min(1.0f, self->vadWakeGain_ + step);
-            out[i * 2] *= self->vadWakeGain_;
-            out[i * 2 + 1] *= self->vadWakeGain_;
+            vadWakeGain_ = std::min(1.0f, vadWakeGain_ + step);
+            out[i * 2] *= vadWakeGain_;
+            out[i * 2 + 1] *= vadWakeGain_;
         }
     }
 
@@ -617,87 +622,87 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
     for (std::size_t i = 0; i < frames * kChannels; ++i) {
         if (std::isnan(out[i]) || std::isinf(out[i])) out[i] = 0.0f;
     }
-    std::memcpy(self->voiceBlock_, out, frames * kChannels * sizeof(float));
-    const float duck = self->duckingStep(frames);
-    std::memset(self->soundBlock_, 0, frames * kChannels * sizeof(float));
-    self->mixer_.mix(self->soundBlock_, frames, kChannels, 1.0f);
+    std::memcpy(voiceBlock_, out, frames * kChannels * sizeof(float));
+    const float duck = duckingStep(frames);
+    std::memset(soundBlock_, 0, frames * kChannels * sizeof(float));
+    mixer_.mix(soundBlock_, frames, kChannels, 1.0f);
 
-    const float fxTarget = self->soundFxSend_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    const float fxTarget = soundFxSend_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     // Time-based ramp works for 256/480/960-frame callbacks alike; a single
     // HQ block must not snap the send fully on or off.
     const float fxStep = 1.0f - std::exp(-float(frames) / (0.010f * float(kSampleRate)));
-    self->fxSendGain_ += (fxTarget - self->fxSendGain_) * fxStep;
-    if (self->fxSendGain_ < 0.001f && fxTarget == 0.0f) self->fxSendGain_ = 0.0f;
+    fxSendGain_ += (fxTarget - fxSendGain_) * fxStep;
+    if (fxSendGain_ < 0.001f && fxTarget == 0.0f) fxSendGain_ = 0.0f;
 
-    if (self->fxSendGain_ > 0.001f) {
+    if (fxSendGain_ > 0.001f) {
         float peak = 0.0f;
         for (std::size_t i = 0; i < frames * kChannels; ++i) {
-            const float a = std::fabs(self->soundBlock_[i]);
+            const float a = std::fabs(soundBlock_[i]);
             if (a > peak) peak = a;
-            if (std::isnan(self->soundBlock_[i]) || std::isinf(self->soundBlock_[i]))
-                self->soundBlock_[i] = 0.0f;
+            if (std::isnan(soundBlock_[i]) || std::isinf(soundBlock_[i]))
+                soundBlock_[i] = 0.0f;
         }
         // Let long cave/reverb/delay tails finish after a clip, but put the
         // extra RVC worker back to sleep much sooner to avoid idle GPU work.
         const std::uint64_t kVoiceTailFrames = std::max<std::uint64_t>(
             std::uint64_t(kSampleRate) / 5,
-            std::uint64_t(self->fxVoice_.tailSeconds() * double(kSampleRate)) +
+            std::uint64_t(fxVoice_.tailSeconds() * double(kSampleRate)) +
                 std::uint64_t(kSampleRate) / 4);
         constexpr std::uint64_t kAiTailFrames = std::uint64_t(kSampleRate) * 3 / 10;
         const bool hasSignal = peak > 0.00001f;
-        self->fxSoundTailFrames_ = hasSignal
+        fxSoundTailFrames_ = hasSignal
                                        ? kVoiceTailFrames
-                                       : (self->fxSoundTailFrames_ > frames
-                                              ? self->fxSoundTailFrames_ - frames
+                                       : (fxSoundTailFrames_ > frames
+                                              ? fxSoundTailFrames_ - frames
                                               : 0);
-        self->fxAiTailFrames_ = hasSignal
+        fxAiTailFrames_ = hasSignal
                                     ? kAiTailFrames
-                                    : (self->fxAiTailFrames_ > frames
-                                           ? self->fxAiTailFrames_ - frames
+                                    : (fxAiTailFrames_ > frames
+                                           ? fxAiTailFrames_ - frames
                                            : 0);
-        const bool fxActive = self->fxSoundTailFrames_ > 0;
-        const bool fxAiSleeping = self->fxAiTailFrames_ == 0;
-        if (self->fxAiControls_.sleeping.load(std::memory_order_relaxed) != fxAiSleeping) {
-            self->fxAiControls_.sleeping.store(fxAiSleeping, std::memory_order_relaxed);
-            self->fxAiStage_.notifyWorker();
+        const bool fxActive = fxSoundTailFrames_ > 0;
+        const bool fxAiSleeping = fxAiTailFrames_ == 0;
+        if (fxAiControls_.sleeping.load(std::memory_order_relaxed) != fxAiSleeping) {
+            fxAiControls_.sleeping.store(fxAiSleeping, std::memory_order_relaxed);
+            fxAiStage_.notifyWorker();
         }
         if (fxActive) {
-            self->processFxEnhancement(self->soundBlock_, self->fxEnhBlock_, frames);
-            self->fxAiStage_.processStereo(self->fxEnhBlock_, self->fxAiBlock_, frames);
-            self->fxVoice_.process(self->fxAiBlock_, self->fxDspBlock_, frames);
+            processFxEnhancement(soundBlock_, fxEnhBlock_, frames);
+            fxAiStage_.processStereo(fxEnhBlock_, fxAiBlock_, frames);
+            fxVoice_.process(fxAiBlock_, fxDspBlock_, frames);
         } else {
-            std::memset(self->fxDspBlock_, 0, frames * kChannels * sizeof(float));
+            std::memset(fxDspBlock_, 0, frames * kChannels * sizeof(float));
         }
-        const float wet = self->fxSendGain_;
+        const float wet = fxSendGain_;
         const float dry = 1.0f - wet;
         for (std::size_t i = 0; i < frames * kChannels; ++i) {
-            self->soundboardBlock_[i] =
-                (self->soundBlock_[i] * dry + self->fxDspBlock_[i] * wet) * duck;
-            out[i] += self->soundboardBlock_[i];
+            soundboardBlock_[i] =
+                (soundBlock_[i] * dry + fxDspBlock_[i] * wet) * duck;
+            out[i] += soundboardBlock_[i];
         }
     } else {
-        if (!self->fxAiControls_.sleeping.load(std::memory_order_relaxed)) {
-            self->fxAiControls_.sleeping.store(true, std::memory_order_relaxed);
-            self->fxAiStage_.notifyWorker();
+        if (!fxAiControls_.sleeping.load(std::memory_order_relaxed)) {
+            fxAiControls_.sleeping.store(true, std::memory_order_relaxed);
+            fxAiStage_.notifyWorker();
         }
         for (std::size_t i = 0; i < frames * kChannels; ++i) {
-            self->soundboardBlock_[i] = self->soundBlock_[i] * duck;
-            out[i] += self->soundboardBlock_[i];
+            soundboardBlock_[i] = soundBlock_[i] * duck;
+            out[i] += soundboardBlock_[i];
         }
     }
 
     // 4b. Preset ambience follows the existing mic VAD, never the soundboard.
     //     It is therefore silent in the channel between phrases.
     {
-        std::memset(self->ambientBlock_, 0, frames * kChannels * sizeof(float));
-        const bool speechActive = self->vadPhraseActive_ && !self->vadSleepState_;
-        const bool ambientSystemOn = self->ambientOn_.load(std::memory_order_relaxed) &&
-                                      self->bypassEnabled() &&
-                                      self->dspOn_.load(std::memory_order_relaxed);
-        self->ambient_.process(self->ambientBlock_, frames, speechActive, ambientSystemOn);
+        std::memset(ambientBlock_, 0, frames * kChannels * sizeof(float));
+        const bool speechActive = vadPhraseActive_ && !vadSleepState_;
+        const bool ambientSystemOn = ambientOn_.load(std::memory_order_relaxed) &&
+                                      bypassEnabled() &&
+                                      dspOn_.load(std::memory_order_relaxed);
+        ambient_.process(ambientBlock_, frames, speechActive, ambientSystemOn);
         for (std::size_t i = 0; i < frames * kChannels; ++i) {
-            out[i] += self->ambientBlock_[i];
-            self->voiceBlock_[i] += self->ambientBlock_[i];
+            out[i] += ambientBlock_[i];
+            voiceBlock_[i] += ambientBlock_[i];
         }
     }
     // Final guard after soundboard FX and custom ambience joins. The monitor
@@ -705,46 +710,47 @@ void AudioEngine::playbackDataCb(ma_device* pDevice, void* pOutput, const void* 
     // the main cable mix.
     for (std::size_t i = 0; i < frames * kChannels; ++i) {
         if (std::isnan(out[i]) || std::isinf(out[i])) out[i] = 0.0f;
-        if (std::isnan(self->voiceBlock_[i]) || std::isinf(self->voiceBlock_[i]))
-            self->voiceBlock_[i] = 0.0f;
-        if (std::isnan(self->soundboardBlock_[i]) || std::isinf(self->soundboardBlock_[i]))
-            self->soundboardBlock_[i] = 0.0f;
+        if (std::isnan(voiceBlock_[i]) || std::isinf(voiceBlock_[i]))
+            voiceBlock_[i] = 0.0f;
+        if (std::isnan(soundboardBlock_[i]) || std::isinf(soundboardBlock_[i]))
+            soundboardBlock_[i] = 0.0f;
     }
 
     // 5. Preview sounds (monitor/original output only, not the main cable).
-    std::memset(self->previewBlock_, 0, frames * kChannels * sizeof(float));
-    self->previewMixer_.mix(self->previewBlock_, frames, kChannels, 1.0f);
+    std::memset(previewBlock_, 0, frames * kChannels * sizeof(float));
+    previewMixer_.mix(previewBlock_, frames, kChannels, 1.0f);
 
     // 6. Feed the monitor path (SPSC -> monitor callback).
-    if (self->monitorActive_.load(std::memory_order_relaxed)) {
-        if (self->monitorPreviewOnly_.load(std::memory_order_relaxed)) {
+    if (monitorActive_.load(std::memory_order_relaxed)) {
+        if (monitorPreviewOnly_.load(std::memory_order_relaxed)) {
             // Preview-only mode: just the preview sounds, NO voice mix.
-            if (self->monitorRing_.write(self->previewBlock_, frames * kChannels) <
+            if (monitorRing_.write(previewBlock_, frames * kChannels) <
                 frames * kChannels)
-                self->monOverflows_.fetch_add(1, std::memory_order_relaxed);
+                monOverflows_.fetch_add(1, std::memory_order_relaxed);
         } else {
             // Independent monitor sends: voice preview and main soundboard can
             // be enabled separately, while explicit previews are always added.
-            if (self->monitorVoice_.load(std::memory_order_relaxed)) {
+            if (monitorVoice_.load(std::memory_order_relaxed)) {
                 for (std::size_t i = 0; i < frames * kChannels; ++i)
-                    self->previewBlock_[i] += self->voiceBlock_[i];
+                    previewBlock_[i] += voiceBlock_[i];
             }
-            if (self->soundboardMonitor_.load(std::memory_order_relaxed)) {
+            if (soundboardMonitor_.load(std::memory_order_relaxed)) {
                 for (std::size_t i = 0; i < frames * kChannels; ++i)
-                    self->previewBlock_[i] += self->soundboardBlock_[i];
+                    previewBlock_[i] += soundboardBlock_[i];
             }
-            if (self->monitorRing_.write(self->previewBlock_, frames * kChannels) <
+            if (monitorRing_.write(previewBlock_, frames * kChannels) <
                 frames * kChannels)
-                self->monOverflows_.fetch_add(1, std::memory_order_relaxed);
+                monOverflows_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     // 7. Captured application audio goes to the virtual cable only. This runs
     //    after the monitor copy so the original application audio is not
     //    monitored twice. The final limiter is transparent below 0.85.
-    self->captureManager_.mixInto(out, frames);
+    captureManager_.mixInto(out, frames);
     for (std::size_t i = 0; i < frames * kChannels; ++i) out[i] = softLimit(out[i]);
 }
+
 
 void AudioEngine::monitorDataCb(ma_device* pDevice, void* pOutput, const void* /*pInput*/,
                                 ma_uint32 frameCount) {

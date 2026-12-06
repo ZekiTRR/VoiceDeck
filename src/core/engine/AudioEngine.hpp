@@ -224,6 +224,9 @@ private:
                                ma_uint32 frameCount);
     static void monitorDataCb(ma_device* pDevice, void* pOutput, const void* pInput,
                               ma_uint32 frameCount);
+    // Device-independent render pass shared by the WASAPI playback callback
+    // and the sAPO worker thread.
+    void renderBlock(float* out, std::size_t frames);
     float duckingStep(std::size_t frames);
     // Audio thread: enhancement params follow the active preset.
     void configureEnhancement(const VoicePreset& p);
