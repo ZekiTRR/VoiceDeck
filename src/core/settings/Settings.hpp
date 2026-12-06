@@ -15,6 +15,12 @@ struct Settings {
     // Output routing: "cable" = virtual audio cable, "apo" = direct mic
     // injection through the VoiceDeck sAPO.
     std::string outputMode = "cable";
+    // Make the virtual cable the system default recording device so Discord,
+    // games and OBS pick up voice + soundboard with no manual setup. The
+    // previous defaults are saved so the change can be undone.
+    bool cableAsDefaultMic = false;
+    std::string savedDefaultCapture;
+    std::string savedDefaultCommunications;
     bool bypass = true;
     bool ducking = false;
     // VAD-gated preset ambiences and soundboard -> current voice/RVC routing.

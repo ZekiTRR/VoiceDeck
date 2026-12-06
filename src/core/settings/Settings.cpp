@@ -33,6 +33,9 @@ bool Settings::load(const std::filesystem::path& file) {
         monitorDevice = j.value("monitorDevice", "");
         outputMode = j.value("outputMode", "cable");
         if (outputMode != "cable" && outputMode != "apo") outputMode = "cable";
+        cableAsDefaultMic = j.value("cableAsDefaultMic", false);
+        savedDefaultCapture = j.value("savedDefaultCapture", "");
+        savedDefaultCommunications = j.value("savedDefaultCommunications", "");
         bypass = j.value("bypass", true);
         ducking = j.value("ducking", false);
         ambientEnabled = j.value("ambientEnabled", true);
@@ -64,6 +67,9 @@ bool Settings::save(const std::filesystem::path& file) const {
     j["playbackDevice"] = playbackDevice;
     j["monitorDevice"] = monitorDevice;
     j["outputMode"] = outputMode;
+    j["cableAsDefaultMic"] = cableAsDefaultMic;
+    j["savedDefaultCapture"] = savedDefaultCapture;
+    j["savedDefaultCommunications"] = savedDefaultCommunications;
     j["bypass"] = bypass;
     j["ducking"] = ducking;
     j["ambientEnabled"] = ambientEnabled;

@@ -867,6 +867,12 @@ void UiApp::handleMessage(const std::string& jsonText) {
         pushState();
         return;
     }
+    if (cmd == "microute") {
+        const std::string err = app_.setCableAsDefaultMic(j.value("on", false));
+        if (!err.empty()) log::error("microute: %s", err.c_str());
+        pushState();
+        return;
+    }
     if (cmd == "installApo" || cmd == "uninstallApo") {
         startApoMaintenance(cmd == "installApo");
         return;

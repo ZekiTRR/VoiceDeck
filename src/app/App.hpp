@@ -145,6 +145,10 @@ struct App {
     std::string setOutputMode(const std::string& mode);
     // Actual mode right now ("cable" when sAPO fell back or is not running).
     std::string effectiveOutputMode() const;
+    // Points the system default recording device at the virtual cable (or
+    // restores the previous defaults). This is what makes Discord/OBS/games
+    // hear voice + soundboard without touching their settings.
+    std::string setCableAsDefaultMic(bool on);
     // Cached sAPO registration status: the query touches the registry and
     // enumerates MMDevices, so it is refreshed at most every 2 seconds.
     apo::Info apoStatus(bool refresh = false) const;

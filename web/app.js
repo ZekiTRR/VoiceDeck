@@ -1425,6 +1425,7 @@ function renderSettings(){
         : `${d.capture[d.curCapture]?.name||"?"} → ${d.playback[d.curPlayback]?.name||"?"}`)
     : "не запущено";
   if(S.outputMode!==undefined&&document.activeElement!==$("outputMode"))$("outputMode").value=S.outputMode;
+  if(document.activeElement!==$("cableMicChk"))$("cableMicChk").checked=!!S.cableAsDefaultMic;
   $("playSelect").disabled=S.outputMode==="apo";
 
   const apo=S.apo||{};
@@ -1607,6 +1608,11 @@ $("outputMode").addEventListener("change",e=>{
   }
   send({cmd:"setOutputMode",mode:e.target.value});
   toast("Режим вывода изменён");settingsRenderedOnce=false;});
+$("cableMicChk").addEventListener("change",e=>{
+  if(!settingsRenderedOnce)return;
+  send({cmd:"microute",on:e.target.checked});
+  toast(e.target.checked?"Кабель назначен микрофоном по умолчанию":"Восстановлен прежний микрофон");
+});
 $("apoInstallBtn").addEventListener("click",()=>{
   if(!confirm("Установить sAPO? Потребуются права администратора, Audiosrv будет перезапущен, защищённый DRM-звук станет недоступен."))return;
   send({cmd:"installApo"});});

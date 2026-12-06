@@ -4,6 +4,7 @@
 #include "app/App.hpp"
 #include "core/platform/ApoInstaller.hpp"
 #include "core/platform/Console.hpp"
+#include "core/platform/DefaultAudioDevice.hpp"
 #include "core/util/Log.hpp"
 #include "ui/UiApp.hpp"
 
@@ -87,6 +88,7 @@ void printHelp() {
     vd::log::info("  select <cN> <pN>             route mic -> chosen output, e.g. select c0 p1");
     vd::log::info("  monitor on [pN] | off       hear the final mix on headphones");
     vd::log::info("  mode cable|apo              output: virtual cable or direct mic sAPO");
+    vd::log::info("  microute on|off             make the cable the system recording device");
     vd::log::info("  add <file> [name]            load a wav/mp3/flac clip into the library");
     vd::log::info("  sounds                       list clips | remove <id> (deletes file too)");
     vd::log::info("  refresh                      pick up new files in data\\sounds (no restart)");
@@ -610,6 +612,26 @@ bool handleCommand(App& app, const std::string& raw, bool& quit) {
         const bool on = (t.size() >= 2) ? (toLower(t[1]) == "on") : !app.engine.dspOn();
         app.setDsp(on);
         vd::log::info("voice DSP: %s", on ? "ON" : "OFF");
+        return true;
+    }
+
+    if (c == "microute") {
+        const vd::audio::DefaultEndpoints current = vd::audio::currentDefaults();
+        if (t.size() < 2) {
+            vd::log::info("cable as default mic: %s",
+                          app.settings.cableAsDefaultMic ? "ON" : "OFF");
+            vd::log::info("current default capture: %s", current.capture.c_str());
+            return true;
+        }
+        const bool on = toLower(t[1]) == "on";
+        const std::string err = app.setCableAsDefaultMic(on);
+        if (!err.empty()) {
+            vd::log::error("microute: %s", err.c_str());
+            return true;
+        }
+        const vd::audio::DefaultEndpoints after = vd::audio::currentDefaults();
+        vd::log::info("system recording device: %s (now %s)",
+                      on ? "virtual cable" : "restored", after.capture.c_str());
         return true;
     }
 

@@ -1,6 +1,7 @@
 #include "app/App.hpp"
 
 #include "core/platform/AutoStart.hpp"
+#include "core/platform/DefaultAudioDevice.hpp"
 #include "core/platform/Console.hpp"
 #include "core/platform/Elevation.hpp"
 #include "core/soundboard/SoundSpectrum.hpp"
@@ -1081,6 +1082,65 @@ void App::finishApoMaintenance() {
                                 err.c_str());
 }
 
+std::string App::setCableAsDefaultMic(bool on) {
+    using namespace vd::audio;
+
+    if (on) {
+        // Locate the cable's *capture* endpoint. VB-CABLE exposes
+        // "CABLE Output", Virtual Audio Cable "Line 1 (...)", and the name may
+        // simply match the configured playback device.
+        std::vector<const DeviceEntry*> candidates;
+        const auto& caps = engine.captureDevices();
+        for (const DeviceEntry& entry : caps) candidates.push_back(&entry);
+
+        auto findCapture = [&](auto predicate) -> std::string {
+            for (const DeviceEntry* entry : candidates) {
+                if (!predicate(*entry)) continue;
+                const std::string id = captureEndpointIdByName(entry->name);
+                if (!id.empty()) return id;
+            }
+            return {};
+        };
+
+        std::string id = findCapture([](const DeviceEntry& e) {
+            return toLower(e.name).find("cable output") != std::string::npos;
+        });
+        if (id.empty()) {
+            id = findCapture([&](const DeviceEntry& e) {
+                return !settings.playbackDevice.empty() &&
+                       e.name == settings.playbackDevice;
+            });
+        }
+        if (id.empty()) {
+            id = findCapture([](const DeviceEntry& e) {
+                return toLower(e.name).find("virtual audio cable") != std::string::npos;
+            });
+        }
+        if (id.empty()) return "cable capture endpoint not found";
+
+        if (!settings.cableAsDefaultMic || settings.savedDefaultCapture.empty()) {
+            const DefaultEndpoints saved = currentDefaults();
+            settings.savedDefaultCapture = saved.capture;
+            settings.savedDefaultCommunications = saved.communications;
+        }
+        if (!setDefaultCapture(id)) return "could not set the default recording device";
+        settings.cableAsDefaultMic = true;
+        log::info("default recording device -> cable");
+    } else {
+        const DefaultEndpoints saved{settings.savedDefaultCapture,
+                                     settings.savedDefaultCommunications,
+                                     !settings.savedDefaultCapture.empty()};
+        if (saved.valid && !restoreDefaults(saved)) {
+            return "could not restore the previous default recording device";
+        }
+        settings.cableAsDefaultMic = false;
+        log::info("default recording device restored");
+    }
+
+    settings.save(settingsFile);
+    return "";
+}
+
 void App::superviseApo() {
     if (settings.outputMode != "apo" || !engine.apoRunning()) {
         apoHealthAt_ = 0;
@@ -1871,6 +1931,7 @@ nlohmann::json App::statusJson() const {
     j["vadThresholdDb"] = double(engine.vadThresholdDb());
     j["latencyMode"] = engine.latencyMode();
     j["outputMode"] = effectiveOutputMode();
+    j["cableAsDefaultMic"] = settings.cableAsDefaultMic;
     j["apoRunning"] = engine.apoRunning();
     j["apoAttached"] = engine.apoAttached();
     j["apoFrames"] = double(engine.apoProcessedFrames());
