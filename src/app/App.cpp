@@ -185,7 +185,7 @@ void App::init() {
     // only "installs once".
     if (wantApo && !apoInstalled(true) && isElevated()) {
         std::string repair;
-        if (apo::install(settings.captureDevice, false, repair) == 0) {
+        if (apo::install(settings.captureDevice, {}, false, repair) == 0) {
             log::info("sAPO registration restored: %s", repair.c_str());
         } else {
             log::warn("sAPO auto-repair failed: %s", repair.c_str());

@@ -23,8 +23,10 @@ constexpr wchar_t kFriendlyName[] = L"VoiceDeck sAPO";
 constexpr wchar_t kThreadingModel[] = L"Both";
 // IID_IAudioProcessingObject; the engine checks that the APO exposes it.
 constexpr wchar_t kApoInterface0[] = L"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}";
-// APO_FLAG_SAMPLESPERFRAME_MUST_MATCH | FRAMESPERSECOND_MUST_MATCH |
-// BITSPERSAMPLE_MUST_MATCH (APO_FLAG_DEFAULT).
+// Must match the flags this class reports from CRegAPOProperties in
+// VoicedeckApo.cpp: the audio engine rejects the APO when the object and the
+// registry metadata disagree. APO_FLAG_DEFAULT = SAMPLESPERFRAME(0x2) |
+// FRAMESPERSECOND(0x4) | BITSPERSAMPLE(0x8), exactly as SYSVAD registers it.
 constexpr DWORD kApoFlags = 0x2 | 0x4 | 0x8;
 
 HRESULT setRegString(HKEY key, LPCWSTR name, LPCWSTR value) {

@@ -37,8 +37,10 @@ Info query(const std::string& captureDevice);
 // Administrator-only. Register the APO in the MFX slot of one capture
 // endpoint, back up every touched registry value and disable protected audio.
 // Returns 0 on success; `message` is UTF-8 in every case.
-int install(const std::string& captureDevice, bool restartService,
-            std::string& message);
+// `dllPath` may point at a newer build while the previous DLL is still mapped
+// by audiodg; empty means "VoicedeckAPO.dll next to the exe".
+int install(const std::string& captureDevice, const std::string& dllPath,
+            bool restartService, std::string& message);
 
 // Administrator-only. Restore every backed-up endpoint value, restore
 // DisableProtectedAudioDG and remove the COM registration.

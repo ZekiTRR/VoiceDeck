@@ -139,6 +139,22 @@ target_compile_definitions(ipc_smoke PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(ipc_smoke PRIVATE advapi32)
 
+# ---- shared-mode WASAPI capture probe (sAPO injection check) ------------
+add_executable(wasapi_probe tools/wasapi-probe/wasapi_probe.cpp)
+target_compile_definitions(wasapi_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(wasapi_probe PRIVATE ole32 uuid)
+
+# ---- microphone capture probe (end-to-end sAPO injection check) ---------
+add_executable(mic_probe
+    tools/mic-probe/mic_probe.cpp
+    third_party/miniaudio/miniaudio.c)
+target_include_directories(mic_probe PRIVATE third_party third_party/miniaudio)
+target_compile_definitions(mic_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_source_files_properties(third_party/miniaudio/miniaudio.c
+                            PROPERTIES COMPILE_OPTIONS "/W0")
+
 # ---- manual sAPO injection check ----------------------------------------
 # Attaches to the live session and injects a sine tone into the soundboard.
 add_executable(apo_tone

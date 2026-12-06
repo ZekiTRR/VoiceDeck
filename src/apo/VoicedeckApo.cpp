@@ -30,9 +30,10 @@ const CRegAPOProperties<1> g_regProps(
     L"Copyright (c) VoiceDeck",
     1, 0,
     __uuidof(IAudioProcessingObject),
-    static_cast<APO_FLAG>(APO_FLAG_INPLACE | APO_FLAG_SAMPLESPERFRAME_MUST_MATCH |
-                          APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
-                          APO_FLAG_BITSPERSAMPLE_MUST_MATCH));
+    // APO_FLAG_DEFAULT exactly as the Microsoft SYSVAD sample declares it.
+    // Claiming APO_FLAG_INPLACE made the engine validate, lock and drop the
+    // APO immediately; we do not need in-place buffers (memmove handles both).
+    APO_FLAG_DEFAULT);
 
 // Offer the same stream as IEEE float so the audio engine can insert its
 // format converter. Called only outside the real-time path.
@@ -399,7 +400,12 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
     output.u32BufferFlags = BUFFER_VALID;
     control.apoFrames.fetch_add(frames, std::memory_order_relaxed);
     control.apoHeartbeat.fetch_add(1, std::memory_order_relaxed);
-    processCalls_.fetch_add(1, std::memory_order_relaxed);
+    if (processCalls_.fetch_add(1, std::memory_order_relaxed) == 0) {
+        // One-off, outside the steady-state path: proves that audio actually
+        // flows through the APO (as opposed to being locked and dropped).
+        vd::apo::diag::logLine(L"APOProcess first block: %u frames, %u ch, bypass %d",
+                               frames, samplesPerFrame_, bypass_ ? 1 : 0);
+    }
 }
 
 void VoicedeckApo::electOwner() noexcept {

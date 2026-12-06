@@ -2,6 +2,8 @@
 
 #include "core/platform/Elevation.hpp"
 #include "core/settings/Settings.hpp"
+#include "ipc/SharedRing.hpp"
+#include "ipc/SharedSession.hpp"
 
 #include "nlohmann/json.hpp"
 
@@ -48,6 +50,10 @@ constexpr wchar_t kDisableSysFxValue[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e
 constexpr wchar_t kSfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 constexpr wchar_t kSfxProcessingModesValue[] =
     L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
+// PKEY_ItemNameDisplay: the name the Windows audio settings show for the
+// effect chain. Equalizer APO writes it; some Windows 11 builds expect it.
+constexpr wchar_t kFxTitleValue[] = L"{b725f130-47ef-101a-a5f1-02608c9eebac},10";
+constexpr wchar_t kFxTitle[] = L"VoiceDeck sAPO";
 
 constexpr wchar_t kMfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
 
@@ -292,6 +298,7 @@ const wchar_t* const kFxSlots[] = {
     L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},5",  // SFX processing modes
     L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6",  // MFX CLSID
     L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},6",  // MFX processing modes
+    L"{b725f130-47ef-101a-a5f1-02608c9eebac},10", // effect display name
     kDisableSysFxName,                            // enable enhancements
 };
 
@@ -589,10 +596,54 @@ void printInfo(const Info& info) {
     std::printf("Status           : %s\n", narrow(statusText(info.status)).c_str());
 }
 
+// Live counters from the shared session. This distinguishes "the engine never
+// processes audio through the APO" from "the APO runs but the worker is not
+// attached", which is what dominates the debugging of silent injection.
+int printStats() {
+    vd::ipc::SharedSession session;
+    std::wstring error;
+    if (!session.open(vd::ipc::SessionNames{}, error)) {
+        std::printf("sAPO session: not found (%s)\n",
+                    narrow(error).c_str());
+        std::printf("the APO is not processing audio right now: something must "
+                    "capture the microphone\n");
+        return 1;
+    }
+
+    vd::ipc::ControlBlock& control = session.control();
+    vd::ipc::FormatDesc format{};
+    session.readFormat(format);
+
+    vd::ipc::RingConsumer voice(control.processedVoice, session.audioBase());
+    vd::ipc::RingConsumer sfx(control.soundboard, session.audioBase());
+    vd::ipc::RingConsumer raw(control.rawMic, session.audioBase());
+
+    std::printf("format           : %u Hz, %u ch\n", format.sampleRate, format.channels);
+    std::printf("apo state        : %u\n", control.apoState.load());
+    std::printf("apo frames       : %llu\n",
+                static_cast<unsigned long long>(control.apoFrames.load()));
+    std::printf("apo heartbeat    : %u\n", control.apoHeartbeat.load());
+    std::printf("owner id / tick  : %u / %u\n", control.apoOwnerId.load(),
+                control.apoOwnerTick.load());
+    std::printf("worker state     : %u (frames %llu, heartbeat %u)\n",
+                control.workerState.load(),
+                static_cast<unsigned long long>(control.workerFrames.load()),
+                control.workerHeartbeat.load());
+    std::printf("voice wet target : %u\n", control.voiceWetTarget.load());
+    std::printf("ring fill        : raw %zu, voice %zu, sfx %zu samples\n",
+                raw.available(), voice.available(), sfx.available());
+    std::printf("underruns        : voice %llu, sfx %llu, raw %llu\n",
+                static_cast<unsigned long long>(control.underrunVoice.load()),
+                static_cast<unsigned long long>(control.underrunSfx.load()),
+                static_cast<unsigned long long>(control.underrunRaw.load()));
+    return 0;
+}
+
 int usage() {
     std::printf("usage:\n"
                 "  voicedeck --apo status [device]\n"
-                "  voicedeck --apo install [device] [--no-restart]\n"
+                "  voicedeck --apo stats\n"
+                "  voicedeck --apo install [device] [--dll path] [--no-restart]\n"
                 "  voicedeck --apo repair [device] [--no-restart]\n"
                 "  voicedeck --apo uninstall [--no-restart]\n");
     return 2;
@@ -673,8 +724,8 @@ Info query(const std::string& captureDevice) {
     return info;
 }
 
-int install(const std::string& captureDevice, bool restartService,
-            std::string& message) {
+int install(const std::string& captureDevice, const std::string& dllPath,
+            bool restartService, std::string& message) {
     if (!isElevated()) {
         message = "administrator rights are required (run from an elevated console)";
         return 5;
@@ -694,9 +745,12 @@ int install(const std::string& captureDevice, bool restartService,
         message = "requested capture endpoint not found; registering all active ones";
     }
 
-    const fs::path dll = exeDir() / L"VoicedeckAPO.dll";
+    fs::path dll = dllPath.empty() ? exeDir() / L"VoicedeckAPO.dll"
+                                   : fs::path(widen(dllPath));
+    std::error_code pathEc;
+    dll = fs::absolute(dll, pathEc);
     if (!fs::exists(dll)) {
-        message = "VoicedeckAPO.dll not found next to voicedeck.exe";
+        message = "VoicedeckAPO.dll not found: " + narrow(dll.wstring());
         return 3;
     }
 
@@ -778,6 +832,8 @@ int install(const std::string& captureDevice, bool restartService,
         writeString(HKEY_LOCAL_MACHINE, fx, kMfxValue, kOurClsid);
         writeMultiString(HKEY_LOCAL_MACHINE, fx, kMfxProcessingModesValue,
                          {kModeDefault, kModeCommunications});
+
+        writeString(HKEY_LOCAL_MACHINE, fx, kFxTitleValue, kFxTitle);
 
         // Force-enable enhancements: the engine skips every sAPO while this
         // is non-zero, and Windows sets it after repeated APO failures.
@@ -885,12 +941,15 @@ int runCliCommand(int argc, char** argv) {
     const std::string command = argv[0];
     bool restart = true;
     std::string device;
+    std::string dllPath;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--no-restart") {
             restart = false;
         } else if (argument == "--elevated") {
             continue; // appended by Elevation::relaunchElevated
+        } else if (argument == "--dll" && i + 1 < argc) {
+            dllPath = argv[++i];
         } else if (device.empty()) {
             device = argument;
         } else {
@@ -908,11 +967,12 @@ int runCliCommand(int argc, char** argv) {
         printInfo(query(device));
         return 0;
     }
+    if (command == "stats") return printStats();
 
     std::string message;
     int code = 0;
     if (command == "install" || command == "repair") {
-        code = install(device, restart, message);
+        code = install(device, dllPath, restart, message);
     } else if (command == "uninstall") {
         code = uninstall(restart, message);
     } else {
