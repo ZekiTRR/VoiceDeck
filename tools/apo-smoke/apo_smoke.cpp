@@ -1,12 +1,19 @@
-// Bring-up check for VoicedeckAPO.dll: load the DLL without registering it,
-// create one APO instance through DllGetClassObject, then run a real
-// LockForProcess / APOProcess pass with a 48 kHz stereo float format.
+// Bring-up check for VoicedeckAPO.dll, without audiodg or administrator rights:
+//   1. load the DLL without registering it and create the COM object;
+//   2. LockForProcess / APOProcess passthrough with 48 kHz stereo float;
+//   3. full injection path: the APO creates a Local test session, a worker-side
+//      ApoClient attaches and feeds the soundboard/voice rings, and the APO
+//      output is validated sample by sample.
 #include <windows.h>
 #include <objbase.h>
 
 #include <audioenginebaseapo.h>
 #include <audiomediatype.h>
 
+#include "ipc/ApoClient.hpp"
+#include "ipc/SharedSession.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +30,10 @@ int fail(const wchar_t* what, HRESULT hr = S_OK) {
     return 1;
 }
 
+bool closeEnough(float a, float b) {
+    return std::fabs(a - b) <= 1e-4f;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -30,6 +41,9 @@ int wmain(int argc, wchar_t** argv) {
         fwprintf(stderr, L"usage: apo_smoke <path to VoicedeckAPO.dll>\n");
         return 2;
     }
+
+    // The test process is not LOCAL SERVICE and cannot create Global objects.
+    SetEnvironmentVariableW(L"VOICEDECK_APO_TEST_NAMESPACE", L"Local");
 
     const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(comInit)) return fail(L"CoInitializeEx failed", comInit);
@@ -125,30 +139,108 @@ int wmain(int argc, wchar_t** argv) {
         return fail(L"LockForProcess failed", hr);
     }
 
-    APO_CONNECTION_PROPERTY inputProperty{};
-    inputProperty.pBuffer = reinterpret_cast<UINT_PTR>(input.data());
-    inputProperty.u32ValidFrameCount = kFrames;
-    inputProperty.u32BufferFlags = BUFFER_VALID;
-    inputProperty.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
+    auto runProcess = [&](const std::vector<float>& source, std::vector<float>& dest) {
+        APO_CONNECTION_PROPERTY inProperty{};
+        inProperty.pBuffer = reinterpret_cast<UINT_PTR>(source.data());
+        inProperty.u32ValidFrameCount = kFrames;
+        inProperty.u32BufferFlags = BUFFER_VALID;
+        inProperty.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
 
-    APO_CONNECTION_PROPERTY outputProperty{};
-    outputProperty.pBuffer = reinterpret_cast<UINT_PTR>(output.data());
-    outputProperty.u32BufferFlags = BUFFER_INVALID;
-    outputProperty.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
+        APO_CONNECTION_PROPERTY outProperty{};
+        outProperty.pBuffer = reinterpret_cast<UINT_PTR>(dest.data());
+        outProperty.u32BufferFlags = BUFFER_INVALID;
+        outProperty.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
 
-    APO_CONNECTION_PROPERTY* processInputs[] = {&inputProperty};
-    APO_CONNECTION_PROPERTY* processOutputs[] = {&outputProperty};
-    realtime->APOProcess(1, processInputs, 1, processOutputs);
+        APO_CONNECTION_PROPERTY* processInputs[] = {&inProperty};
+        APO_CONNECTION_PROPERTY* processOutputs[] = {&outProperty};
+        realtime->APOProcess(1, processInputs, 1, processOutputs);
+        return outProperty.u32BufferFlags;
+    };
 
-    bool ok = outputProperty.u32ValidFrameCount == kFrames &&
-              outputProperty.u32BufferFlags == BUFFER_VALID &&
-              std::memcmp(input.data(), output.data(), input.size() * sizeof(float)) == 0;
+    bool ok = true;
 
-    // Silent input must stay silent and not touch the buffer.
-    inputProperty.u32BufferFlags = BUFFER_SILENT;
-    outputProperty.u32BufferFlags = BUFFER_INVALID;
-    realtime->APOProcess(1, processInputs, 1, processOutputs);
-    ok = ok && outputProperty.u32BufferFlags == BUFFER_SILENT;
+    // 1. Plain passthrough.
+    ok = ok && runProcess(input, output) == BUFFER_VALID &&
+         std::memcmp(input.data(), output.data(), input.size() * sizeof(float)) == 0;
+
+    // 2. Injection path through the shared-memory session.
+    const vd::ipc::SessionNames testNames{
+        L"Local\\Voicedeck_APO_Control_v1",
+        L"Local\\Voicedeck_APO_DataEvent_v1",
+        L"Local\\Voicedeck_APO_Owner_v1"};
+
+    vd::ipc::SharedSession session;
+    std::wstring error;
+    bool opened = false;
+    for (int attempt = 0; attempt < 50 && !opened; ++attempt) {
+        opened = session.open(testNames, error);
+        if (!opened) Sleep(10);
+    }
+    if (!opened) {
+        fwprintf(stderr, L"worker could not open the APO session: %ls\n", error.c_str());
+        ok = false;
+    }
+
+    bool injectionOk = opened;
+    if (opened) {
+        vd::ipc::ApoClient client(session);
+        injectionOk = client.attach(error);
+        if (injectionOk) {
+            client.markRunning();
+
+            std::vector<float> tone(input.size());
+            std::vector<float> processed(input.size());
+            for (std::size_t i = 0; i < input.size(); ++i) {
+                tone[i] = 0.25f * float(std::sin(double(i) * 0.03));
+                processed[i] = 0.5f * float(std::sin(double(i) * 0.05));
+            }
+
+            // First pass after the heartbeat leaves watchdog bypass. The APO
+            // discards stale ring content at that point, so inject afterwards.
+            client.heartbeat();
+            runProcess(input, output);
+
+            // Soundboard is added on top of the raw microphone. The 5 ms
+            // fade-in completes after 240 frames.
+            injectionOk = injectionOk &&
+                client.writeSoundboard(tone.data(), tone.size()) == tone.size();
+            runProcess(input, output);
+            for (std::size_t i = 240 * kChannels; i < output.size() && injectionOk; ++i) {
+                const float expected =
+                    std::clamp(input[i] + tone[i], -1.0f, 1.0f);
+                injectionOk = closeEnough(output[i], expected);
+            }
+
+            // Voice fully replaces the microphone once wet.
+            client.setVoiceWet(true);
+            injectionOk = injectionOk &&
+                client.writeVoice(processed.data(), processed.size()) == processed.size();
+            runProcess(input, output);
+            for (std::size_t i = 240 * kChannels; i < output.size() && injectionOk; ++i) {
+                injectionOk = closeEnough(output[i], processed[i]);
+            }
+
+            client.setVoiceWet(false);
+            client.detach();
+        }
+        session.close();
+    }
+    ok = ok && injectionOk;
+
+    // 3. Silent input stays silent.
+    APO_CONNECTION_PROPERTY silentInput{};
+    silentInput.pBuffer = reinterpret_cast<UINT_PTR>(input.data());
+    silentInput.u32ValidFrameCount = kFrames;
+    silentInput.u32BufferFlags = BUFFER_SILENT;
+    silentInput.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
+    APO_CONNECTION_PROPERTY silentOutput{};
+    silentOutput.pBuffer = reinterpret_cast<UINT_PTR>(output.data());
+    silentOutput.u32BufferFlags = BUFFER_INVALID;
+    silentOutput.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
+    APO_CONNECTION_PROPERTY* silentInputs[] = {&silentInput};
+    APO_CONNECTION_PROPERTY* silentOutputs[] = {&silentOutput};
+    realtime->APOProcess(1, silentInputs, 1, silentOutputs);
+    ok = ok && silentOutput.u32BufferFlags == BUFFER_SILENT;
 
     hr = configuration->UnlockForProcess();
     ok = ok && SUCCEEDED(hr);
@@ -160,7 +252,7 @@ int wmain(int argc, wchar_t** argv) {
     FreeLibrary(module);
     CoUninitialize();
 
-    if (!ok) return fail(L"APOProcess passthrough mismatch");
-    wprintf(L"OK: APO COM object created and passthrough verified\n");
+    if (!ok) return fail(L"APO verification failed");
+    wprintf(L"OK: passthrough and shared-memory injection verified\n");
     return 0;
 }

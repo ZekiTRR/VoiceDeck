@@ -187,9 +187,15 @@ if(VOICEDECK_ENABLE_APO)
         ole32
         uuid)
 
-    # Loads the DLL without registering it and creates one APO instance.
-    add_executable(apo_smoke tools/apo-smoke/apo_smoke.cpp)
+    # Loads the DLL without registering it and exercises the full RT path
+    # (passthrough + shared-memory injection) in-process.
+    add_executable(apo_smoke
+        tools/apo-smoke/apo_smoke.cpp
+        src/ipc/ApoClient.cpp
+        src/ipc/SharedSession.cpp)
+    target_include_directories(apo_smoke PRIVATE src)
     target_compile_definitions(apo_smoke PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(apo_smoke PRIVATE audiomediatypecrt ole32 uuid)
+    target_link_libraries(apo_smoke PRIVATE audiomediatypecrt advapi32 ole32 uuid)
+    add_dependencies(apo_smoke voicedeck_apo)
 endif()

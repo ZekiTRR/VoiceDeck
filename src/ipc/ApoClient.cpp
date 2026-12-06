@@ -63,6 +63,22 @@ std::size_t ApoClient::rawAvailable() const {
     return raw_ ? raw_->available() : 0;
 }
 
+std::size_t ApoClient::voicePending() const {
+    return voice_ ? voice_->pending() : 0;
+}
+
+std::size_t ApoClient::voiceSpace() const {
+    return voice_ ? voice_->space() : 0;
+}
+
+std::size_t ApoClient::soundboardPending() const {
+    return soundboard_ ? soundboard_->pending() : 0;
+}
+
+std::size_t ApoClient::soundboardSpace() const {
+    return soundboard_ ? soundboard_->space() : 0;
+}
+
 void ApoClient::heartbeat() {
     session_.control().workerHeartbeat.fetch_add(1, std::memory_order_relaxed);
 }

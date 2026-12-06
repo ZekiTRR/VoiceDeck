@@ -9,6 +9,20 @@
 
 namespace {
 
+// Tests load the APO in a normal user process and cannot create Global
+// objects. VOICEDECK_APO_TEST_NAMESPACE=Local switches the session to the
+// per-session namespace so the whole RT path can be exercised in-process.
+vd::ipc::SessionNames sessionNames() {
+    wchar_t value[16]{};
+    if (GetEnvironmentVariableW(L"VOICEDECK_APO_TEST_NAMESPACE", value, 16) &&
+        _wcsicmp(value, L"Local") == 0) {
+        return {L"Local\\Voicedeck_APO_Control_v1",
+                L"Local\\Voicedeck_APO_DataEvent_v1",
+                L"Local\\Voicedeck_APO_Owner_v1"};
+    }
+    return {};
+}
+
 const CRegAPOProperties<1> g_regProps(
     CLSID_VoicedeckApo,
     L"VoiceDeck sAPO",
@@ -178,7 +192,7 @@ HRESULT VoicedeckApo::LockForProcess(UINT32 u32NumInputConnections,
 
     std::wstring error;
     if (vd::ipc::validSessionConfig(config) &&
-        session_.create(config, vd::ipc::SessionNames{}, error)) {
+        session_.create(config, sessionNames(), error)) {
         rawRing_.emplace(session_.control().rawMic, session_.audioBase());
         voiceRing_.emplace(session_.control().processedVoice, session_.audioBase());
         soundboardRing_.emplace(session_.control().soundboard, session_.audioBase());
@@ -268,9 +282,18 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
     const std::uint32_t heartbeat =
         control.workerHeartbeat.load(std::memory_order_acquire);
     if (heartbeat != lastWorkerHeartbeat_) {
+        const bool wasBypassed = bypass_;
         lastWorkerHeartbeat_ = heartbeat;
         framesSinceHeartbeat_ = 0;
         bypass_ = false;
+        if (wasBypassed) {
+            // The worker was gone: drop whatever it queued meanwhile and
+            // re-prime, otherwise we would play stale voice.
+            voiceRing_->discard(voiceRing_->available());
+            soundboardRing_->discard(soundboardRing_->available());
+            wetGain_ = 0.0f;
+            soundboardGain_ = 0.0f;
+        }
     } else {
         framesSinceHeartbeat_ += frames;
         if (framesSinceHeartbeat_ > std::uint64_t(sampleRate_) / 5) { // 200 ms

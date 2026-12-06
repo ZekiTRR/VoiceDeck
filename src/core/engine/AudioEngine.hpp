@@ -23,9 +23,15 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace vd {
+
+namespace ipc {
+class ApoClient;
+class SharedSession;
+} // namespace ipc
 
 struct DeviceEntry {
     ma_device_id id{};
@@ -87,6 +93,14 @@ public:
     void stopMonitor();
     bool isRunning() const { return running_.load(std::memory_order_relaxed); }
     bool monitorRunning() const { return monRunning_; }
+
+    // --- sAPO output mode ----------------------------------------------------
+    // Renders the same DSP/mixer graph into the APO's shared-memory rings
+    // instead of a WASAPI playback device. The physical microphone must not be
+    // captured directly in this mode: the APO is the microphone source.
+    bool startApo(std::string& err);
+    void stopApo();
+    bool apoRunning() const { return apoRunning_.load(std::memory_order_relaxed); }
     AppAudioCaptureManager& captureManager() { return captureManager_; }
     const AppAudioCaptureManager& captureManager() const { return captureManager_; }
 
@@ -227,6 +241,16 @@ private:
     // Device-independent render pass shared by the WASAPI playback callback
     // and the sAPO worker thread.
     void renderBlock(float* out, std::size_t frames);
+
+    // sAPO worker internals.
+    void apoWorkerLoop();
+    bool apoAttach(std::wstring& error);
+    void apoDetach();
+    void apoConfigure(std::uint32_t sampleRate, std::uint16_t channels);
+    void apoReleaseResamplers();
+    std::size_t apoEngineToDevice(const float* source, std::size_t frames,
+                                 ma_resampler& resampler, float* stereoScratch,
+                                 std::vector<float>& destination);
     float duckingStep(std::size_t frames);
     // Audio thread: enhancement params follow the active preset.
     void configureEnhancement(const VoicePreset& p);
@@ -269,6 +293,30 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> monitorActive_{false};
+
+    // sAPO worker (thread + shared-memory client). Devices stay stopped.
+    std::thread apoThread_;
+    std::atomic<bool> apoQuit_{false};
+    std::atomic<bool> apoRunning_{false};
+    std::unique_ptr<ipc::SharedSession> apoSession_;
+    std::unique_ptr<ipc::ApoClient> apoClient_;
+    ma_resampler apoRawTo48_{};
+    ma_resampler apoVoiceToDev_{};
+    ma_resampler apoSfxToDev_{};
+    bool apoResamplersReady_ = false;
+    bool apoWet_ = false;
+    std::uint32_t apoDeviceRate_ = 0;
+    std::uint16_t apoDeviceChannels_ = 0;
+    std::atomic<double> apoLatencyMs_{0.0}; // UI-readable estimate
+    std::size_t apoReadFrames_ = 0;
+    std::vector<float> apoRawDev_;
+    std::vector<float> apoRawStereo_;
+    std::vector<float> apoRaw48_;
+    std::vector<float> apoMix48_;
+    std::vector<float> apoVoiceStereo_;
+    std::vector<float> apoSfxStereo_;
+    std::vector<float> apoVoiceDev_;
+    std::vector<float> apoSfxDev_;
     std::atomic<bool> bypass_{true};
     std::atomic<int> latencyMode_{0};
     std::atomic<bool> ducking_{false};

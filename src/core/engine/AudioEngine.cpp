@@ -3,7 +3,10 @@
 #include "core/platform/ThreadAffinity.hpp"
 #include "core/settings/Settings.hpp"
 #include "core/util/Log.hpp"
+#include "ipc/ApoClient.hpp"
+#include "ipc/SharedSession.hpp"
 
+#include <avrt.h>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -363,6 +366,16 @@ std::string AudioEngine::currentPlaybackName() const {
 
 double AudioEngine::endToEndLatencyMs() const {
     if (!isRunning()) return 0.0;
+    if (apoRunning()) {
+        // Transport + priming delay, then the same algorithmic stages as the
+        // cable mode (the APO itself is zero-latency).
+        double ms = apoLatencyMs_.load(std::memory_order_relaxed);
+        if (bypassEnabled() && dspOn() && !vadSleeping()) {
+            ms += double(voiceLatencyMs());
+            if (aiEnabled() && aiService_.isReady()) ms += aiLatencyMs();
+        }
+        return ms;
+    }
     const double rate = double(kSampleRate);
     // Capture buffer + playback buffer + smoothed mic-ring backlog.
     double ms = (double(capBufferFrames_.load(std::memory_order_relaxed)) +
@@ -959,6 +972,280 @@ float AudioEngine::duckingStep(std::size_t /*frames*/) {    if (!duckingOn()) {
     // Per-block smoothing (~10 ms blocks) - click-free transitions.
     duck_ += (target - duck_) * 0.25f;
     return duck_;
+}
+
+// ---------------------------------------------------------------------------
+// sAPO output mode
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr std::size_t kApoReadFrames = 1024; // device frames per worker pass
+constexpr std::size_t kApoMaxFrames = 8192;  // resampler headroom
+
+void mapToStereo(const float* source, std::size_t frames, std::size_t channels,
+                 float* destination) {
+    if (channels == 2) {
+        std::memcpy(destination, source, frames * 2 * sizeof(float));
+        return;
+    }
+    if (channels == 1) {
+        for (std::size_t i = 0; i < frames; ++i) {
+            destination[i * 2] = source[i];
+            destination[i * 2 + 1] = source[i];
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < frames; ++i) {
+        destination[i * 2] = source[i * channels];
+        destination[i * 2 + 1] = source[i * channels + 1];
+    }
+}
+
+void mapFromStereo(const float* source, std::size_t frames, std::size_t channels,
+                   float* destination) {
+    if (channels == 2) {
+        std::memcpy(destination, source, frames * 2 * sizeof(float));
+        return;
+    }
+    if (channels == 1) {
+        for (std::size_t i = 0; i < frames; ++i)
+            destination[i] = 0.5f * (source[i * 2] + source[i * 2 + 1]);
+        return;
+    }
+    for (std::size_t i = 0; i < frames; ++i) {
+        destination[i * channels] = source[i * 2];
+        destination[i * channels + 1] = source[i * 2 + 1];
+        for (std::size_t channel = 2; channel < channels; ++channel)
+            destination[i * channels + channel] = 0.0f;
+    }
+}
+} // namespace
+
+bool AudioEngine::startApo(std::string& err) {
+    if (apoRunning_.load(std::memory_order_relaxed)) return true;
+
+    // The cable path must be fully stopped: capturing the physical mic while
+    // the APO injects into it would create a feedback loop.
+    stopDevices();
+
+    micRing_.reset();
+    micPath_.reset();
+    micPath_.setTargetFrames(480.0); // 10 ms: APO and worker share the clock
+    const float silence[480 * kChannels] = {};
+    micRing_.write(silence, 480 * kChannels);
+
+    apoWet_ = false;
+    apoLatencyMs_.store(0.0, std::memory_order_relaxed);
+    apoQuit_.store(false, std::memory_order_relaxed);
+    apoRunning_.store(true, std::memory_order_release);
+    running_.store(true, std::memory_order_relaxed);
+    apoThread_ = std::thread([this] { apoWorkerLoop(); });
+
+    err.clear();
+    return true;
+}
+
+void AudioEngine::stopApo() {
+    if (!apoRunning_.load(std::memory_order_relaxed)) return;
+
+    apoQuit_.store(true, std::memory_order_relaxed);
+    if (apoThread_.joinable()) apoThread_.join();
+    apoRunning_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_relaxed);
+
+    if (apoClient_) {
+        apoClient_->setVoiceWet(false);
+        apoClient_->detach();
+    }
+    if (apoSession_) apoSession_->close();
+    apoReleaseResamplers();
+}
+
+void AudioEngine::apoWorkerLoop() {
+    DWORD taskIndex = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    std::wstring error;
+    std::uint32_t formatCheck = 0;
+
+    while (!apoQuit_.load(std::memory_order_relaxed)) {
+        if (!apoSession_ || !apoSession_->valid() || !apoClient_ ||
+            !apoClient_->attached()) {
+            apoDetach();
+            if (!apoAttach(error)) {
+                Sleep(250); // the APO is loaded when the mic endpoint is used
+                continue;
+            }
+        }
+
+        ipc::FormatDesc format{};
+        if ((++formatCheck & 63) == 0 && apoSession_->readFormat(format) &&
+            (format.sampleRate != apoDeviceRate_ ||
+             format.channels != apoDeviceChannels_)) {
+            apoDetach(); // re-lock with the new endpoint format
+            continue;
+        }
+
+        if (!apoClient_->waitForData(100)) continue;
+        if (!apoResamplersReady_) continue;
+
+        const std::size_t channels = apoDeviceChannels_;
+        const std::size_t got =
+            apoClient_->readRaw(apoRawDev_.data(), apoReadFrames_ * channels);
+        if (!got) continue;
+        const std::size_t deviceFrames = got / channels;
+
+        // 1. Device format -> 48 kHz stereo for the engine.
+        mapToStereo(apoRawDev_.data(), deviceFrames, channels, apoRawStereo_.data());
+        ma_uint64 inFrames = deviceFrames;
+        ma_uint64 outFrames = kApoMaxFrames;
+        if (ma_resampler_process_pcm_frames(&apoRawTo48_, apoRawStereo_.data(),
+                                            &inFrames, apoRaw48_.data(),
+                                            &outFrames) != MA_SUCCESS) {
+            continue;
+        }
+        const std::size_t frames = std::size_t(outFrames);
+        if (!frames || frames > kMaxBlockFrames) continue;
+
+        double sum = 0.0;
+        for (std::size_t i = 0; i < frames * kChannels; ++i)
+            sum += double(apoRaw48_[i]) * double(apoRaw48_[i]);
+        micLevel_.store(float(std::sqrt(sum / double(frames * kChannels))),
+                        std::memory_order_relaxed);
+        capTicks_.fetch_add(1, std::memory_order_relaxed);
+        capFramesTotal_.fetch_add(deviceFrames, std::memory_order_relaxed);
+        if (micRing_.write(apoRaw48_.data(), frames * kChannels) < frames * kChannels)
+            capOverflows_.fetch_add(1, std::memory_order_relaxed);
+
+        // 2. Same DSP/mixer graph as the cable mode.
+        renderBlock(apoMix48_.data(), frames);
+        playTicks_.fetch_add(1, std::memory_order_relaxed);
+        playFramesTotal_.fetch_add(frames, std::memory_order_relaxed);
+
+        // 3. Split the isolated buses back to the device format.
+        const std::size_t voiceOut =
+            apoEngineToDevice(voiceBlock_, frames, apoVoiceToDev_,
+                              apoVoiceStereo_.data(), apoVoiceDev_);
+        const std::size_t sfxOut =
+            apoEngineToDevice(soundboardBlock_, frames, apoSfxToDev_,
+                              apoSfxStereo_.data(), apoSfxDev_);
+        if (voiceOut &&
+            apoClient_->writeVoice(apoVoiceDev_.data(), voiceOut) < voiceOut) {
+            apoSession_->control().droppedVoice.fetch_add(1,
+                                                          std::memory_order_relaxed);
+        }
+        if (sfxOut) apoClient_->writeSoundboard(apoSfxDev_.data(), sfxOut);
+
+        // 4. Prime the processed-voice ring to the algorithmic latency before
+        //    the APO may replace the raw microphone.
+        double latencyMs = voiceLatencyMs() + 10.0; // Stretch + drift buffer
+        if (aiControls_.enabled.load(std::memory_order_relaxed))
+            latencyMs += aiLatencyMs();
+        latencyMs += 20.0; // two quanta of margin
+        const std::uint32_t primeFrames = std::uint32_t(
+            std::max(480.0, latencyMs * double(apoDeviceRate_) / 1000.0));
+        apoLatencyMs_.store(double(primeFrames) * 1000.0 / double(apoDeviceRate_),
+                            std::memory_order_relaxed);
+        apoSession_->control().pipelineDelayFrames.store(primeFrames,
+                                                        std::memory_order_relaxed);
+
+        const std::size_t pending = apoClient_->voicePending() / channels;
+        if (!apoWet_ && pending >= primeFrames) apoWet_ = true;
+        else if (apoWet_ && pending < primeFrames / 2) apoWet_ = false;
+        apoClient_->setVoiceWet(apoWet_);
+
+        apoClient_->heartbeat();
+    }
+
+    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    apoDetach();
+}
+
+bool AudioEngine::apoAttach(std::wstring& error) {
+    if (!apoSession_) apoSession_ = std::make_unique<ipc::SharedSession>();
+    if (!apoSession_->valid() &&
+        !apoSession_->open(ipc::SessionNames{}, error)) {
+        return false;
+    }
+    if (!apoClient_) apoClient_ = std::make_unique<ipc::ApoClient>(*apoSession_);
+    if (!apoClient_->attached() && !apoClient_->attach(error)) return false;
+
+    ipc::FormatDesc format{};
+    if (!apoSession_->readFormat(format)) return false;
+    if (format.sampleRate != apoDeviceRate_ ||
+        format.channels != apoDeviceChannels_ || !apoResamplersReady_) {
+        apoConfigure(format.sampleRate, format.channels);
+    }
+    if (!apoResamplersReady_) {
+        error = L"unsupported sAPO format";
+        return false;
+    }
+    apoClient_->markRunning();
+    return true;
+}
+
+void AudioEngine::apoDetach() {
+    if (apoClient_) apoClient_->detach();
+    if (apoSession_) apoSession_->close();
+}
+
+void AudioEngine::apoConfigure(std::uint32_t sampleRate, std::uint16_t channels) {
+    apoReleaseResamplers();
+    apoDeviceRate_ = sampleRate;
+    apoDeviceChannels_ = channels;
+    if (!sampleRate || !channels) return;
+
+    ma_resampler_config config = ma_resampler_config_init(
+        ma_format_f32, kChannels, sampleRate, kSampleRate, ma_resample_algorithm_linear);
+    if (ma_resampler_init(&config, nullptr, &apoRawTo48_) != MA_SUCCESS) return;
+
+    config = ma_resampler_config_init(
+        ma_format_f32, kChannels, kSampleRate, sampleRate, ma_resample_algorithm_linear);
+    if (ma_resampler_init(&config, nullptr, &apoVoiceToDev_) != MA_SUCCESS) {
+        ma_resampler_uninit(&apoRawTo48_, nullptr);
+        return;
+    }
+    if (ma_resampler_init(&config, nullptr, &apoSfxToDev_) != MA_SUCCESS) {
+        ma_resampler_uninit(&apoRawTo48_, nullptr);
+        ma_resampler_uninit(&apoVoiceToDev_, nullptr);
+        return;
+    }
+
+    apoReadFrames_ = std::max<std::size_t>(
+        1, std::min<std::size_t>(kApoReadFrames,
+                                std::size_t(kMaxBlockFrames) * sampleRate / kSampleRate));
+
+    apoRawDev_.assign(apoReadFrames_ * channels, 0.0f);
+    apoRawStereo_.assign(apoReadFrames_ * kChannels, 0.0f);
+    apoRaw48_.assign(kApoMaxFrames * kChannels, 0.0f);
+    apoMix48_.assign(kMaxBlockFrames * kChannels, 0.0f);
+    apoVoiceStereo_.assign(kApoMaxFrames * kChannels, 0.0f);
+    apoSfxStereo_.assign(kApoMaxFrames * kChannels, 0.0f);
+    apoVoiceDev_.assign(kApoMaxFrames * channels, 0.0f);
+    apoSfxDev_.assign(kApoMaxFrames * channels, 0.0f);
+    apoResamplersReady_ = true;
+}
+
+void AudioEngine::apoReleaseResamplers() {
+    if (!apoResamplersReady_) return;
+    ma_resampler_uninit(&apoRawTo48_, nullptr);
+    ma_resampler_uninit(&apoVoiceToDev_, nullptr);
+    ma_resampler_uninit(&apoSfxToDev_, nullptr);
+    apoResamplersReady_ = false;
+}
+
+std::size_t AudioEngine::apoEngineToDevice(const float* source, std::size_t frames,
+                                           ma_resampler& resampler,
+                                           float* stereoScratch,
+                                           std::vector<float>& destination) {
+    ma_uint64 inFrames = frames;
+    ma_uint64 outFrames = kApoMaxFrames;
+    if (ma_resampler_process_pcm_frames(&resampler, source, &inFrames, stereoScratch,
+                                        &outFrames) != MA_SUCCESS) {
+        return 0;
+    }
+    mapFromStereo(stereoScratch, std::size_t(outFrames), apoDeviceChannels_,
+                  destination.data());
+    return std::size_t(outFrames) * apoDeviceChannels_;
 }
 
 } // namespace vd

@@ -31,11 +31,16 @@ public:
           data_(mappingBase + control.dataOffset / sizeof(float)),
           mask_(std::size_t(control.capacitySamples) - 1) {}
 
+    std::size_t capacity() const noexcept { return mask_ + 1; }
+
     std::size_t space() const noexcept {
         const uint64_t write = control_.writePos.load(std::memory_order_relaxed);
         const uint64_t read = control_.readPos.load(std::memory_order_acquire);
         return std::size_t(control_.capacitySamples - (write - read));
     }
+
+    // Samples written but not consumed yet.
+    std::size_t pending() const noexcept { return capacity() - space(); }
 
     std::size_t write(const float* src, std::size_t count) noexcept {
         const uint64_t write = control_.writePos.load(std::memory_order_relaxed);

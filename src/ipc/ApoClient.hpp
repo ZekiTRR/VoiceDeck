@@ -26,6 +26,10 @@ public:
     std::size_t writeVoice(const float* src, std::size_t count);
     std::size_t writeSoundboard(const float* src, std::size_t count);
     std::size_t rawAvailable() const;
+    std::size_t voicePending() const;
+    std::size_t voiceSpace() const;
+    std::size_t soundboardPending() const;
+    std::size_t soundboardSpace() const;
 
     void heartbeat();
     void markRunning();
