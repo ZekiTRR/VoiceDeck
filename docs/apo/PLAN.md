@@ -185,3 +185,45 @@ struct alignas(64) ControlBlock {
 - [ ] Backup/restore реестра, обновление драйвера, repair.
 - [ ] DRM-звук (Netflix 4K) предупреждён и проверен при выключенном режиме.
 - [ ] Регресс кабельного режима.
+
+## 10. Реализация (rev. 3)
+
+### Уже в коде
+
+| Компонент | Файлы | Состояние |
+|---|---|---|
+| APO COM + passthrough + RT-кольца + watchdog + фейды | `src/apo/` | собрано, проверено `apo_smoke` |
+| ControlBlock / SPSC view / SharedSession / ApoClient | `src/ipc/` | собрано, проверено `ipc_smoke` |
+| Регистратор MFX + backup/restore + `DisableProtectedAudioDG` | `src/core/platform/ApoInstaller.*` | `status` проверен, `install` требует admin |
+| CLI `--apo status/install/repair/uninstall` | `src/app/main.cpp` | собрано |
+| Ручная инъекция тона | `tools/apo-tone/` | собрано |
+
+APO реализует весь RT-контракт: `APOProcess` не аллоцирует, не лочит, не читает
+реестр и не бросает исключений; `SetEvent` вызывается только при
+`workerWaiting != 0`; watchdog считается в обработанных кадрах, а не по QPC;
+`RingControl` разносит `writePos`/`readPos` по разным кэш-линиям.
+
+### Уточнения, найденные при реализации
+
+- DACL: `GRGW` на event **не** даёт `SYNCHRONIZE` (generic mapping event-объекта
+  не включает wait-право в GENERIC_READ/WRITE). Используется явная маска
+  `0x100007` = `SYNCHRONIZE | EVENT_QUERY/MODIFY_STATE | FILE_MAP_READ/WRITE`.
+- `CBaseAudioProcessingObject` наследует три `IUnknown` (по одному на APO-
+  интерфейс): конкретный APO обязан сам реализовать
+  `QueryInterface/AddRef/Release`.
+- В установленном WDK библиотека называется `audiobaseprocessingobject.lib`
+  (+ `audiomediatypecrt.lib`), заголовки лежат в `Windows Kits\...\um`.
+- `CBaseAudioProcessingObject` принимает `APO_REG_PROPERTIES*` (см.
+  `CRegAPOProperties<N>`).
+
+### Остаток работ
+
+- `RenderCore` / `IAudioTransport` / `CableTransport` / `ApoTransport` в
+  `AudioEngine` (шов выделен, DSP не переписывается).
+- Настройка `outputMode` в `Settings` + переключатель в WebView2 UI.
+- ApoTransport: саундборд и Voice Changer в кольца, priming/delay controller,
+  self-monitor.
+- Repair после обновлений драйвера по Device Instance Path, UI-статусы,
+  UAC-поток установки из интерфейса.
+- Подпись APO и предупреждение о DRM-звуке в UI.
+
