@@ -52,4 +52,32 @@ ElevateResult relaunchElevated(const std::string& args) {
     return ElevateResult::Failed;
 }
 
+ElevateResult runElevatedAndWait(const std::string& args, unsigned long& exitCode) {
+    exitCode = 1;
+    const std::wstring exe = exePath();
+    if (exe.empty()) return ElevateResult::Failed;
+    std::wstring params = utf8ToUtf16(args);
+    if (!params.empty()) params += L" ";
+    params += L"--elevated";
+
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = L"runas";
+    info.lpFile = exe.c_str();
+    info.lpParameters = params.c_str();
+    info.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&info)) {
+        const DWORD err = GetLastError();
+        return err == ERROR_CANCELLED ? ElevateResult::Cancelled : ElevateResult::Failed;
+    }
+    if (!info.hProcess) return ElevateResult::Failed;
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hProcess);
+    exitCode = code;
+    return ElevateResult::Launched;
+}
+
 } // namespace vd

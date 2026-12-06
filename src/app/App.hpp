@@ -2,6 +2,7 @@
 
 #include "core/dsp/Preset.hpp"
 #include "core/engine/AudioEngine.hpp"
+#include "core/platform/ApoInstaller.hpp"
 #include "core/platform/HotkeyManager.hpp"
 #include "core/settings/Settings.hpp"
 #include "core/soundboard/SoundBank.hpp"
@@ -13,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -141,6 +143,16 @@ struct App {
     // Switches between the virtual cable and the direct microphone sAPO.
     // Returns "" on success (the mode is persisted), else an error message.
     std::string setOutputMode(const std::string& mode);
+    // Actual mode right now ("cable" when sAPO fell back or is not running).
+    std::string effectiveOutputMode() const;
+    // Cached sAPO registration status: the query touches the registry and
+    // enumerates MMDevices, so it is refreshed at most every 2 seconds.
+    apo::Info apoStatus(bool refresh = false) const;
+    bool apoInstalled(bool refresh = false) const;
+    // Stops audio around an elevated sAPO install/uninstall (Audiosrv is
+    // restarted by the elevated process) and restores the previous mode.
+    void prepareForApoMaintenance();
+    void finishApoMaintenance();
     bool setMonitor(bool on, size_t playbackIdx = SIZE_MAX); // SIZE_MAX = default
     bool setMonitorOutput(std::size_t playbackIdx);
 
@@ -169,6 +181,12 @@ struct App {
     int livePresetIndex_ = -1;
 
 private:
+    mutable std::mutex apoStatusMtx_;
+    mutable apo::Info apoStatus_;
+    mutable std::uint64_t apoStatusAt_ = 0;
+    std::string apoMaintenanceMode_;
+    bool apoMaintenanceBusy_ = false;
+
     // Monitor lifetime is derived from these explicit desired states instead
     // of which feature happened to open the device first.
     bool voiceMonitorOn_ = false;

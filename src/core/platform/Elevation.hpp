@@ -15,4 +15,9 @@ enum class ElevateResult { Launched, Cancelled, Failed };
 // process never tries to elevate itself again.
 ElevateResult relaunchElevated(const std::string& args);
 
+// Same, but waits for the elevated process to exit and returns its exit code.
+// Used by the UI install/uninstall flow, which must know when Audiosrv was
+// restarted before it reopens the audio devices.
+ElevateResult runElevatedAndWait(const std::string& args, unsigned long& exitCode);
+
 } // namespace vd

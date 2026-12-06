@@ -179,10 +179,13 @@ void App::init() {
             }
         }
     }
-    if (settings.outputMode == "apo") {
+    const bool wantApo = settings.outputMode == "apo";
+    if (wantApo && apoInstalled(true)) {
         if (!engine.startApo(err))
             log::warn("failed to start sAPO mode: %s", err.c_str());
     } else if (capIdx != SIZE_MAX && playIdx != SIZE_MAX) {
+        if (wantApo)
+            log::warn("sAPO is not installed for this microphone - using the virtual cable");
         if (engine.start(capIdx, playIdx, err)) {
             settings.captureDevice = engine.currentCaptureName();
             settings.playbackDevice = engine.currentPlaybackName();
@@ -993,12 +996,12 @@ void App::reconcileMonitor() {
 
 std::string App::setOutputMode(const std::string& mode) {
     const std::string normalized = (mode == "apo" || mode == "direct") ? "apo" : "cable";
-    if (normalized == settings.outputMode &&
-        (normalized == "apo") == engine.apoRunning()) {
-        return "";
-    }
+    const bool active = (normalized == "apo") ? engine.apoRunning() : engine.isRunning();
+    if (normalized == settings.outputMode && active) return "";
 
     if (normalized == "apo") {
+        if (!apoInstalled(true))
+            return "sAPO is not installed for this microphone - run --apo install";
         std::string err;
         if (!engine.startApo(err)) return err.empty() ? "failed to start sAPO" : err;
         log::info("output mode: direct microphone (sAPO)");
@@ -1028,6 +1031,43 @@ std::string App::setOutputMode(const std::string& mode) {
     settings.outputMode = normalized;
     settings.save(settingsFile);
     return "";
+}
+
+std::string App::effectiveOutputMode() const {
+    return engine.apoRunning() ? "apo" : "cable";
+}
+
+apo::Info App::apoStatus(bool refresh) const {
+    std::lock_guard<std::mutex> lock(apoStatusMtx_);
+    const std::uint64_t now = GetTickCount64();
+    if (refresh || apoStatusAt_ == 0 || now - apoStatusAt_ > 2000) {
+        apoStatus_ = apo::query(settings.captureDevice);
+        apoStatusAt_ = now;
+    }
+    return apoStatus_;
+}
+
+bool App::apoInstalled(bool refresh) const {
+    return apoStatus(refresh).status == apo::Status::Installed;
+}
+
+void App::prepareForApoMaintenance() {
+    apoMaintenanceMode_ = settings.outputMode;
+    apoMaintenanceBusy_ = true;
+    // The elevated installer restarts Audiosrv: release every audio device
+    // first so the restart cannot deadlock against this process.
+    if (engine.apoRunning()) engine.stopApo();
+    else engine.stopDevices();
+}
+
+void App::finishApoMaintenance() {
+    apoMaintenanceBusy_ = false;
+    const bool installed = apoInstalled(true);
+    const std::string err =
+        (apoMaintenanceMode_ == "apo" && installed) ? setOutputMode("apo")
+                                                   : setOutputMode("cable");
+    if (!err.empty()) log::warn("could not restore audio after sAPO maintenance: %s",
+                                err.c_str());
 }
 
 void App::selectDevices(std::size_t captureIdx, std::size_t playbackIdx) {
@@ -1792,8 +1832,19 @@ nlohmann::json App::statusJson() const {
     j["vadSleeping"] = engine.vadSleeping();
     j["vadThresholdDb"] = double(engine.vadThresholdDb());
     j["latencyMode"] = engine.latencyMode();
-    j["outputMode"] = settings.outputMode;
+    j["outputMode"] = effectiveOutputMode();
     j["apoRunning"] = engine.apoRunning();
+    {
+        const apo::Info info = apoStatus();
+        nlohmann::json apoJson;
+        apoJson["installed"] = info.status == apo::Status::Installed;
+        apoJson["needsRepair"] = info.status == apo::Status::NeedsRepair;
+        apoJson["endpointFound"] = info.endpointFound;
+        apoJson["dllPresent"] = info.dllPresent;
+        apoJson["protectedAudioDisabled"] = info.protectedAudioDisabled;
+        apoJson["busy"] = apoMaintenanceBusy_;
+        j["apo"] = std::move(apoJson);
+    }
     j["capturePeriod"] = engine.actualCapturePeriodFrames();
     j["playbackPeriod"] = engine.actualPlaybackPeriodFrames();
     j["captureRate"] = engine.actualCaptureSampleRate();

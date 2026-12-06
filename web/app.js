@@ -1426,11 +1426,23 @@ function renderSettings(){
     : "не запущено";
   if(S.outputMode!==undefined&&document.activeElement!==$("outputMode"))$("outputMode").value=S.outputMode;
   $("playSelect").disabled=S.outputMode==="apo";
-  $("outputNote").textContent=S.outputMode==="apo"
-    ? (S.apoRunning
-        ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки APO (--apo install)."
-        : "Ожидание sAPO: установите APO и включите микрофон. Смена микрофона требует повторной установки APO (--apo install).")
-    : "Звук идёт в виртуальный кабель; выберите его вход в Discord/OBS.";
+
+  const apo=S.apo||{};
+  $("apoInstallBtn").disabled=!!apo.busy;
+  $("apoRemoveBtn").disabled=!!apo.busy;
+  $("apoInstallBtn").style.display=apo.installed?"none":"";
+  $("apoRemoveBtn").style.display=apo.installed?"":"none";
+  if(apo.busy){
+    $("outputNote").textContent="Установка/удаление sAPO… Подтвердите запрос UAC.";
+  }else if(S.outputMode==="apo"){
+    $("outputNote").textContent=S.apoRunning
+      ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки."
+      : "Ожидание sAPO: включите микрофон в приложении-клиенте (Discord/OBS).";
+  }else if(apo.installed){
+    $("outputNote").textContent="sAPO установлен. Выберите «Прямой микрофон (sAPO)» для инъекции.";
+  }else{
+    $("outputNote").textContent="Звук идёт в виртуальный кабель; выберите его вход в Discord/OBS.";
+  }
 }
 
 // Meters
@@ -1581,8 +1593,20 @@ $("uiLanguage").addEventListener("change",e=>{
 });
 $("latencyMode").addEventListener("change",e=>{send({cmd:"setLatencyMode",mode:+e.target.value});
   toast("Задержка изменена");settingsRenderedOnce=false;});
-$("outputMode").addEventListener("change",e=>{send({cmd:"setOutputMode",mode:e.target.value});
+$("outputMode").addEventListener("change",e=>{
+  if(e.target.value==="apo"&&S&&S.apo&&!S.apo.installed){
+    toast("sAPO не установлен: нажмите «Установить»");
+    e.target.value=S.outputMode||"cable";
+    return;
+  }
+  send({cmd:"setOutputMode",mode:e.target.value});
   toast("Режим вывода изменён");settingsRenderedOnce=false;});
+$("apoInstallBtn").addEventListener("click",()=>{
+  if(!confirm("Установить sAPO? Потребуются права администратора, Audiosrv будет перезапущен, защищённый DRM-звук станет недоступен."))return;
+  send({cmd:"installApo"});});
+$("apoRemoveBtn").addEventListener("click",()=>{
+  if(!confirm("Удалить sAPO и восстановить исходные значения реестра?"))return;
+  send({cmd:"uninstallApo"});});
 $("origSelect").addEventListener("change",e=>{
   if(!settingsRenderedOnce)return;
   send({cmd:"monitorOutput",idx:+e.target.value});

@@ -2,6 +2,7 @@
 
 #include "app/App.hpp"
 #include "app/resource.h"
+#include "core/platform/Elevation.hpp"
 #include "core/util/Log.hpp"
 
 #include <windows.h>
@@ -29,6 +30,7 @@ namespace vd {
 namespace {
 
 constexpr UINT WM_APP_DRAIN = WM_APP + 1;
+constexpr UINT WM_APP_APO_DONE = WM_APP + 2;
 constexpr UINT kTimerMeters = 1;
 constexpr wchar_t kWindowClass[] = L"VoiceDeckUI";
 
@@ -112,6 +114,8 @@ private:
     void openAmbientDialog(int presetIdx);
     void openPthDialog();
     void convertPth(const nlohmann::json& j);
+    // Runs the elevated sAPO install/uninstall and posts WM_APP_APO_DONE.
+    void startApoMaintenance(bool install);
 
     void postJson(const nlohmann::json& j); // any thread
     void notify(const std::string& text);   // toast in the web UI
@@ -137,6 +141,7 @@ private:
 
     App& app_;
     HWND hwnd_ = nullptr;
+    bool apoMaintenanceRunning_ = false;
     ICoreWebView2Environment* env_ = nullptr;
     ICoreWebView2Controller* controller_ = nullptr;
     ICoreWebView2* web_ = nullptr;
@@ -543,6 +548,29 @@ void UiApp::requestExit() {
     if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
+void UiApp::startApoMaintenance(bool install) {
+    if (apoMaintenanceRunning_) return;
+    apoMaintenanceRunning_ = true;
+
+    // Release the audio devices first: the elevated helper restarts Audiosrv.
+    app_.prepareForApoMaintenance();
+
+    const std::string device = app_.settings.captureDevice;
+    std::string args = install ? "--apo install" : "--apo uninstall";
+    if (install && !device.empty()) args += " \"" + device + "\"";
+
+    const HWND window = hwnd_;
+    std::thread([window, args] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        unsigned long exitCode = 1;
+        const ElevateResult result = runElevatedAndWait(args, exitCode);
+        PostMessageW(window, WM_APP_APO_DONE, WPARAM(exitCode), LPARAM(int(result)));
+        if (com == S_OK || com == S_FALSE) CoUninitialize();
+    }).detach();
+
+    pushState(); // apo.busy = true
+}
+
 void UiApp::suspendWebView() {
     if (!web_ || suspendRequested_) return;
     ICoreWebView2_3* w3 = nullptr;
@@ -834,6 +862,10 @@ void UiApp::handleMessage(const std::string& jsonText) {
             app_.setOutputMode(j.value("mode", std::string("cable")));
         if (!err.empty()) log::error("output mode: %s", err.c_str());
         pushState();
+        return;
+    }
+    if (cmd == "installApo" || cmd == "uninstallApo") {
+        startApoMaintenance(cmd == "installApo");
         return;
     }
 
@@ -1450,6 +1482,19 @@ LRESULT UiApp::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_DRAIN:
             drainPending();
             return 0;
+        case WM_APP_APO_DONE: {
+            apoMaintenanceRunning_ = false;
+            const unsigned long code = static_cast<unsigned long>(wp);
+            const auto result = static_cast<ElevateResult>(lp);
+            if (result != ElevateResult::Launched) {
+                log::warn("sAPO maintenance was cancelled or could not start");
+            } else {
+                log::info("sAPO maintenance finished with exit code %lu", code);
+            }
+            app_.finishApoMaintenance();
+            pushState();
+            return 0;
+        }
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
