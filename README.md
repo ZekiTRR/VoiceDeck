@@ -73,6 +73,31 @@ data\
 
 Поддерживаются WASAPI-устройства Windows. Рекомендуется заранее выставить 48 kHz в свойствах микрофона и кабеля.
 
+### Прямой режим в микрофон (sAPO)
+
+Второй режим вывода: голос и звуки саундборда подаются прямо в выбранный микрофон
+через собственный System Audio Processing Object, без виртуального кабеля и
+драйверов ядра. Переключатель «Режим вывода» находится на вкладке настроек
+(или команда `mode apo` / `mode cable` в `--cli`).
+
+Установка (один раз, из консоли администратора):
+
+```powershell
+.\voicedeck.exe --apo install "Микрофон (USB Microphone)"
+```
+
+Установка регистрирует APO в MFX-слоте выбранного устройства, сохраняет бэкап
+исходных значений реестра в `data\apo\` и перезапускает `Audiosrv`. Удаление:
+
+```powershell
+.\voicedeck.exe --apo uninstall
+```
+
+Ограничения: APO регистрируется только на одном микрофоне; пока режим включён,
+в системе недоступен защищённый DRM-звук (например, 4K Netflix в Edge), потому
+что требуется `DisableProtectedAudioDG`. Подробности и чек-лист тестирования —
+в [docs/apo/PLAN.md](docs/apo/PLAN.md).
+
 ## Сборка
 
 Требуются: Windows 10/11 x64, MSVC (C++20), CMake 3.20+. WebView2 Runtime встроен в Windows 10/11. Зависимости (miniaudio, nlohmann/json, Signalsmith, DaisySP, iir1, ONNX Runtime, WebView2 SDK) включены в `third_party\`.

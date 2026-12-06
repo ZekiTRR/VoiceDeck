@@ -73,6 +73,31 @@ For Russian or other languages you need a voice trained on that language — VCT
 
 WASAPI devices on Windows 10/11. Setting 48 kHz on your mic and cable is recommended.
 
+### Direct microphone mode (sAPO)
+
+A second output mode: voice and soundboard audio are fed straight into the
+selected microphone through VoiceDeck's own System Audio Processing Object,
+without a virtual cable or kernel drivers. The "Output mode" switch lives on the
+settings tab (or use `mode apo` / `mode cable` in `--cli`).
+
+One-time install from an administrator console:
+
+```powershell
+.\voicedeck.exe --apo install "Microphone (USB Audio Device)"
+```
+
+It registers the APO in the MFX slot of that endpoint, backs up every touched
+registry value under `data\apo\` and restarts `Audiosrv`. Remove it with:
+
+```powershell
+.\voicedeck.exe --apo uninstall
+```
+
+Limitations: the APO is registered on one microphone at a time; while the mode is
+active, protected DRM audio (for example 4K Netflix in Edge) is unavailable
+because `DisableProtectedAudioDG` is required. Details and the test checklist are
+in [docs/apo/PLAN.md](docs/apo/PLAN.md).
+
 ## Building
 
 Requires Windows 10/11 x64, MSVC (C++20), CMake 3.20+. WebView2 Runtime ships with Windows 10/11. All dependencies (miniaudio, nlohmann/json, Signalsmith, DaisySP, iir1, ONNX Runtime, WebView2 SDK) are vendored in `third_party\`.

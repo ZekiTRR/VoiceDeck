@@ -1,3 +1,16 @@
+# Unreleased
+
+## sAPO direct microphone mode
+
+- New output mode: inject voice and soundboard directly into a physical microphone through VoiceDeck's own APO (`VoicedeckAPO.dll`), without a virtual cable or kernel driver.
+- Shared-memory bridge with three lock-free SPSC rings, cache-line-separated indices, a frame-based watchdog that bypasses to the raw microphone within 200 ms if the app dies, and click-free fades.
+- Settings: "Output mode" selector (virtual cable / direct microphone), persisted in `settings.json`; `mode cable|apo` in the CLI.
+- Installer/uninstaller: `--apo status|install|repair|uninstall`, MFX-slot registration, registry backup/restore under `data\apo\`, protected-audio handling and `Audiosrv` restart.
+- APO builds are optional: `-DVOICEDECK_ENABLE_APO=ON` (requires the WDK).
+- Known limits: one microphone endpoint, DRM audio is unavailable while enabled, and the sAPO mode needs the APO installed by an administrator.
+
+---
+
 # VoiceDeck 2.0.0
 
 ## Highlights
