@@ -185,7 +185,7 @@ void App::init() {
     // only "installs once".
     if (wantApo && !apoInstalled(true) && isElevated()) {
         std::string repair;
-        if (apo::install(settings.captureDevice, {}, false, repair) == 0) {
+        if (apo::install(settings.captureDevice, {}, false, false, repair) == 0) {
             log::info("sAPO registration restored: %s", repair.c_str());
         } else {
             log::warn("sAPO auto-repair failed: %s", repair.c_str());
@@ -1081,6 +1081,33 @@ void App::finishApoMaintenance() {
                                 err.c_str());
 }
 
+void App::superviseApo() {
+    if (settings.outputMode != "apo" || !engine.apoRunning()) {
+        apoHealthAt_ = 0;
+        return;
+    }
+    if (engine.apoProcessedFrames() > 0) {
+        // Audio really flows through the APO: healthy.
+        apoHealthAt_ = GetTickCount64();
+        apoFellBack_ = false;
+        return;
+    }
+
+    const std::uint64_t now = GetTickCount64();
+    if (apoHealthAt_ == 0) apoHealthAt_ = now;
+    if (now - apoHealthAt_ < 10000) return;
+
+    // Ten seconds without a single processed block: the audio engine loaded
+    // and dropped our APO. Restore the working path and persist it so the next
+    // launch never starts silent either.
+    apoFellBack_ = true;
+    apoHealthAt_ = 0;
+    log::warn("sAPO is not processing audio on this system - switching back to "
+              "the virtual cable");
+    const std::string err = setOutputMode("cable");
+    if (!err.empty()) log::error("automatic fallback failed: %s", err.c_str());
+}
+
 void App::selectDevices(std::size_t captureIdx, std::size_t playbackIdx) {
     if (settings.outputMode == "apo") {
         // The injection endpoint is fixed at install time: remember the
@@ -1846,6 +1873,8 @@ nlohmann::json App::statusJson() const {
     j["outputMode"] = effectiveOutputMode();
     j["apoRunning"] = engine.apoRunning();
     j["apoAttached"] = engine.apoAttached();
+    j["apoFrames"] = double(engine.apoProcessedFrames());
+    j["apoFellBack"] = apoFellBack_;
     {
         const apo::Info info = apoStatus();
         nlohmann::json apoJson;

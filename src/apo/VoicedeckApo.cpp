@@ -92,12 +92,23 @@ STDMETHODIMP_(ULONG) VoicedeckApo::Release() {
 HRESULT VoicedeckApo::IsInputFormatSupported(IAudioMediaType* pOutputFormat,
                                             IAudioMediaType* pRequestedInputFormat,
                                             IAudioMediaType** ppSupportedInputFormat) {
-    if (!pRequestedInputFormat) return E_POINTER;
+    // A null requested format is the documented "give me your preferred
+    // format" query. Returning E_POINTER here makes audiodg fail the whole
+    // capture graph, so delegate that case to the base implementation.
+    if (!pRequestedInputFormat) {
+        return CBaseAudioProcessingObject::IsInputFormatSupported(
+            pOutputFormat, pRequestedInputFormat, ppSupportedInputFormat);
+    }
     if (ppSupportedInputFormat) *ppSupportedInputFormat = nullptr;
 
     UNCOMPRESSEDAUDIOFORMAT format{};
     HRESULT hr = pRequestedInputFormat->GetUncompressedAudioFormat(&format);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        // Never fail the graph on a format we cannot inspect: fall back to the
+        // base class instead of rejecting the stream.
+        return CBaseAudioProcessingObject::IsInputFormatSupported(
+            pOutputFormat, pRequestedInputFormat, ppSupportedInputFormat);
+    }
 
     // The mix only ever runs in float32 and at most kMaxChannels wide.
     UNCOMPRESSEDAUDIOFORMAT closest = format;
@@ -133,12 +144,18 @@ HRESULT VoicedeckApo::IsInputFormatSupported(IAudioMediaType* pOutputFormat,
 HRESULT VoicedeckApo::IsOutputFormatSupported(IAudioMediaType* pInputFormat,
                                              IAudioMediaType* pRequestedOutputFormat,
                                              IAudioMediaType** ppSupportedOutputFormat) {
-    if (!pRequestedOutputFormat) return E_POINTER;
+    if (!pRequestedOutputFormat) {
+        return CBaseAudioProcessingObject::IsOutputFormatSupported(
+            pInputFormat, pRequestedOutputFormat, ppSupportedOutputFormat);
+    }
     if (ppSupportedOutputFormat) *ppSupportedOutputFormat = nullptr;
 
     UNCOMPRESSEDAUDIOFORMAT format{};
     HRESULT hr = pRequestedOutputFormat->GetUncompressedAudioFormat(&format);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        return CBaseAudioProcessingObject::IsOutputFormatSupported(
+            pInputFormat, pRequestedOutputFormat, ppSupportedOutputFormat);
+    }
 
     UNCOMPRESSEDAUDIOFORMAT closest = format;
     bool needsConversion = false;
@@ -225,20 +242,30 @@ HRESULT VoicedeckApo::LockForProcess(UINT32 u32NumInputConnections,
     framesAtLock_ = (ppInputConnections && ppInputConnections[0])
                         ? ppInputConnections[0]->u32MaxFrameCount
                         : 0;
-    if (!samplesPerFrame_ || !ppInputConnections || !ppInputConnections[0] ||
-        !ppInputConnections[0]->pFormat) {
-        vd::apo::diag::logLine(L"LockForProcess: invalid connection descriptors");
-        return E_UNEXPECTED;
+
+    // Never fail the caller's stream because of our own diagnostics: an APO
+    // that rejects LockForProcess makes the whole capture endpoint unusable.
+    if (!samplesPerFrame_) samplesPerFrame_ = 2;
+    if (!ppInputConnections || !ppInputConnections[0] || !ppInputConnections[0]->pFormat) {
+        vd::apo::diag::logLine(L"LockForProcess: no descriptors, passthrough");
+        bypass_ = true;
+        return S_OK;
     }
 
     UNCOMPRESSEDAUDIOFORMAT format{};
     if (FAILED(ppInputConnections[0]->pFormat->GetUncompressedAudioFormat(&format)) ||
         format.guidFormatType != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
-        return E_UNEXPECTED; // we only advertise float
+        vd::apo::diag::logLine(L"LockForProcess: non-float format, passthrough");
+        bypass_ = true;
+        return S_OK;
     }
 
     sampleRate_ = UINT32(format.fFramesPerSecond + 0.5f);
-    if (!sampleRate_) return E_UNEXPECTED;
+    if (!sampleRate_) {
+        vd::apo::diag::logLine(L"LockForProcess: unknown rate, passthrough");
+        bypass_ = true;
+        return S_OK;
+    }
 
     const float fadeSeconds = 0.005f;
     wetStep_ = 1.0f / std::max(1.0f, fadeSeconds * float(sampleRate_));

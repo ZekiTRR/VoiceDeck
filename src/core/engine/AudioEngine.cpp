@@ -1036,6 +1036,7 @@ bool AudioEngine::startApo(std::string& err) {
     micRing_.write(silence, 480 * kChannels);
 
     apoWet_ = false;
+    apoProcessedFrames_.store(0, std::memory_order_relaxed);
     apoLatencyMs_.store(0.0, std::memory_order_relaxed);
     apoLastTickMs_ = 0;
     apoIdleSilence_.assign(kMaxBlockFrames * kChannels, 0.0f);
@@ -1115,6 +1116,10 @@ void AudioEngine::apoWorkerLoop() {
             apoDetach(); // re-lock with the new endpoint format
             continue;
         }
+
+        apoProcessedFrames_.store(apoSession_->control().apoFrames.load(
+                                      std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
 
         if (!apoClient_->waitForData(10)) {
             apoIdleTick();

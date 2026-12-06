@@ -643,7 +643,7 @@ int usage() {
     std::printf("usage:\n"
                 "  voicedeck --apo status [device]\n"
                 "  voicedeck --apo stats\n"
-                "  voicedeck --apo install [device] [--dll path] [--no-restart]\n"
+                "  voicedeck --apo install [device] [--dll path] [--all] [--no-restart]\n"
                 "  voicedeck --apo repair [device] [--no-restart]\n"
                 "  voicedeck --apo uninstall [--no-restart]\n");
     return 2;
@@ -725,7 +725,7 @@ Info query(const std::string& captureDevice) {
 }
 
 int install(const std::string& captureDevice, const std::string& dllPath,
-            bool restartService, std::string& message) {
+            bool allEndpoints, bool restartService, std::string& message) {
     if (!isElevated()) {
         message = "administrator rights are required (run from an elevated console)";
         return 5;
@@ -778,9 +778,11 @@ int install(const std::string& captureDevice, const std::string& dllPath,
         return 6;
     }
 
-    // Install on every capture endpoint: this is the "install once" part, so
-    // switching microphones later needs no second UAC prompt.
-    const std::vector<Endpoint> targets = collectEndpoints(captureDevice);
+    // Default: only the selected microphone, so a misbehaving APO cannot take
+    // down every capture endpoint at once. --all opts into the "install once
+    // for all microphones" behaviour.
+    std::vector<Endpoint> targets = collectEndpoints(captureDevice);
+    if (!allEndpoints && !targets.empty()) targets.resize(1);
     std::string installed;
     for (const Endpoint& target : targets) {
         const fs::path manifestFile = manifestPath(target.guid);
@@ -940,6 +942,7 @@ int runCliCommand(int argc, char** argv) {
 
     const std::string command = argv[0];
     bool restart = true;
+    bool allEndpoints = false;
     std::string device;
     std::string dllPath;
     for (int i = 1; i < argc; ++i) {
@@ -950,6 +953,8 @@ int runCliCommand(int argc, char** argv) {
             continue; // appended by Elevation::relaunchElevated
         } else if (argument == "--dll" && i + 1 < argc) {
             dllPath = argv[++i];
+        } else if (argument == "--all") {
+            allEndpoints = true;
         } else if (device.empty()) {
             device = argument;
         } else {
@@ -972,7 +977,7 @@ int runCliCommand(int argc, char** argv) {
     std::string message;
     int code = 0;
     if (command == "install" || command == "repair") {
-        code = install(device, dllPath, restart, message);
+        code = install(device, dllPath, allEndpoints, restart, message);
     } else if (command == "uninstall") {
         code = uninstall(restart, message);
     } else {

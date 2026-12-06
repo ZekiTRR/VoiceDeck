@@ -891,6 +891,7 @@ int runCli(App& app) {
         lk.unlock();
         for (const std::string& l : local)
             if (!handleCommand(app, l, quit)) break;
+        app.superviseApo();
         if (eof && !quit) {
             vd::log::info("stdin closed");
             break;

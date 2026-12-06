@@ -39,8 +39,10 @@ Info query(const std::string& captureDevice);
 // Returns 0 on success; `message` is UTF-8 in every case.
 // `dllPath` may point at a newer build while the previous DLL is still mapped
 // by audiodg; empty means "VoicedeckAPO.dll next to the exe".
+// `allEndpoints` also registers every other capture endpoint (one install for
+// all microphones); by default only the selected one is touched.
 int install(const std::string& captureDevice, const std::string& dllPath,
-            bool restartService, std::string& message);
+            bool allEndpoints, bool restartService, std::string& message);
 
 // Administrator-only. Restore every backed-up endpoint value, restore
 // DisableProtectedAudioDG and remove the COM registration.

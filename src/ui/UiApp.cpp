@@ -530,6 +530,9 @@ void UiApp::pushState() {
 }
 
 void UiApp::pushMeters() {
+    // Health check runs even while the window is minimized: a silent
+    // microphone must never go unnoticed.
+    app_.superviseApo();
     if (!web_ || metersPaused_) return;
     // Closed/crashed capture processes are removed from the active list.
     if (app_.engine.captureManager().reapFinished()) {

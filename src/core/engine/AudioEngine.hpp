@@ -104,6 +104,11 @@ public:
     // True only when the worker is actually attached to the APO's shared
     // session (i.e. audiodg has loaded the APO for the endpoint).
     bool apoAttached() const { return apoAttached_.load(std::memory_order_relaxed); }
+    // Frames the APO actually processed. Zero while attached means the engine
+    // locked the APO but is not streaming through it.
+    std::uint64_t apoProcessedFrames() const {
+        return apoProcessedFrames_.load(std::memory_order_relaxed);
+    }
     AppAudioCaptureManager& captureManager() { return captureManager_; }
     const AppAudioCaptureManager& captureManager() const { return captureManager_; }
 
@@ -305,6 +310,7 @@ private:
     std::atomic<bool> apoQuit_{false};
     std::atomic<bool> apoRunning_{false};
     std::atomic<bool> apoAttached_{false};
+    std::atomic<std::uint64_t> apoProcessedFrames_{0};
     std::unique_ptr<ipc::SharedSession> apoSession_;
     std::unique_ptr<ipc::ApoClient> apoClient_;
     ma_resampler apoRawTo48_{};

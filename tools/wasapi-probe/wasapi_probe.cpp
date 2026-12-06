@@ -9,8 +9,12 @@
 #include <mmdeviceapi.h>
 #include <objbase.h>
 
+#include <functiondiscoverykeys_devpkey.h>
+
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace {
 
@@ -39,9 +43,55 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // --render performs the same probe on the default playback endpoint: that
+    // path never touches the sAPO, so it isolates a broken APO from a broken
+    // audio stack.
+    const bool renderMode = (argc > 1 && std::strcmp(argv[1], "--render") == 0);
+
     IMMDevice* device = nullptr;
-    hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
-    if (FAILED(hr)) {
+    if (renderMode) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        if (FAILED(hr)) {
+            printError("GetDefaultAudioEndpoint(render)", hr);
+            return 1;
+        }
+    } else if (argc > 2) {
+        // Pick a capture endpoint whose friendly name contains argv[2].
+        const int len = MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, nullptr, 0);
+        std::wstring needle(size_t(len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, needle.data(), len);
+
+        IMMDeviceCollection* collection = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE,
+                                                     &collection))) {
+            UINT count = 0;
+            collection->GetCount(&count);
+            for (UINT i = 0; i < count && !device; ++i) {
+                IMMDevice* candidate = nullptr;
+                if (FAILED(collection->Item(i, &candidate))) continue;
+                IPropertyStore* store = nullptr;
+                if (SUCCEEDED(candidate->OpenPropertyStore(STGM_READ, &store))) {
+                    PROPVARIANT name{};
+                    PropVariantInit(&name);
+                    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &name)) &&
+                        name.vt == VT_LPWSTR && name.pwszVal &&
+                        std::wcsstr(name.pwszVal, needle.c_str())) {
+                        device = candidate;
+                        candidate = nullptr;
+                        std::printf("device: %ls\n", name.pwszVal);
+                    }
+                    PropVariantClear(&name);
+                    store->Release();
+                }
+                if (candidate) candidate->Release();
+            }
+            collection->Release();
+        }
+    }
+    if (!device && !renderMode) {
+        hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
+    }
+    if (!device) {
         printError("GetDefaultAudioEndpoint", hr);
         return 1;
     }

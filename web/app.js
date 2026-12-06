@@ -1434,12 +1434,16 @@ function renderSettings(){
   $("apoRemoveBtn").style.display=(apo.installed||apo.needsRepair)?"":"none";
   if(apo.busy){
     $("outputNote").textContent="Установка/удаление sAPO… Подтвердите запрос UAC.";
+  }else if(S.apoFellBack){
+    $("outputNote").textContent="sAPO не обрабатывает звук на этой системе — автоматически включён виртуальный кабель (всё работает). Удаление sAPO вернёт защищённый DRM-звук.";
   }else if(apo.needsRepair){
-    $("outputNote").textContent="sAPO установлен частично: нажмите «Установить» для починки (MFX processing modes / enhancements / protected audio).";
+    $("outputNote").textContent="sAPO установлен частично: нажмите «Установить» для починки.";
   }else if(S.outputMode==="apo"){
-    $("outputNote").textContent=S.apoAttached
-      ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки."
-      : "Ожидание sAPO: включите микрофон в приложении-клиенте (Discord/OBS).";
+    $("outputNote").textContent=(S.apoFrames>0)
+      ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен."
+      : (S.apoAttached
+          ? "sAPO подключён, но ещё не обрабатывает звук. Откройте микрофон в Discord/OBS."
+          : "Ожидание sAPO: включите микрофон в приложении-клиенте (Discord/OBS).");
   }else if(apo.installed){
     $("outputNote").textContent="sAPO установлен. Выберите «Прямой микрофон (sAPO)» для инъекции.";
   }else{

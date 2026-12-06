@@ -153,6 +153,10 @@ struct App {
     // restarted by the elevated process) and restores the previous mode.
     void prepareForApoMaintenance();
     void finishApoMaintenance();
+    // Safety net: if sAPO mode is selected but the engine never processes a
+    // single frame (unsigned APOs are not always accepted), fall back to the
+    // virtual cable instead of leaving the user with a silent microphone.
+    void superviseApo();
     bool setMonitor(bool on, size_t playbackIdx = SIZE_MAX); // SIZE_MAX = default
     bool setMonitorOutput(std::size_t playbackIdx);
 
@@ -186,6 +190,8 @@ private:
     mutable std::uint64_t apoStatusAt_ = 0;
     std::string apoMaintenanceMode_;
     bool apoMaintenanceBusy_ = false;
+    std::uint64_t apoHealthAt_ = 0;
+    bool apoFellBack_ = false;
 
     // Monitor lifetime is derived from these explicit desired states instead
     // of which feature happened to open the device first.
