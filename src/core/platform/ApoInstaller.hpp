@@ -22,6 +22,9 @@ struct Info {
     bool protectedAudioDisabled = false;
     bool enhancementsEnabled = true; // PKEY_AudioEndpoint_Disable_SysFx != 1
     bool processingModesConfigured = false; // PKEY_MFX_ProcessingModes...
+    // HKCR\AudioEngine\AudioProcessingObjects\{CLSID}; without it the audio
+    // engine never loads the APO, even with a perfect FxProperties entry.
+    bool metadataRegistered = false;
     bool hasBackup = false;
     bool hasAudioBackup = false;
     std::vector<std::wstring> availableEndpoints;

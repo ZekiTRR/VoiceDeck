@@ -23,30 +23,10 @@ namespace {
 constexpr wchar_t kSessionDacl[] =
     L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;0x100007;;;IU)";
 
-// One injection session per audiodg process. The claim is intentionally never
-// released: APO instances are created and destroyed with device graphs, but the
-// process-wide ownership must survive them, otherwise a re-created instance
-// could never re-attach to the still-mapped section.
-std::mutex g_ownerLock;
-HANDLE g_ownerMutex = nullptr;
-int g_ownerState = 0; // 0 = unclaimed, 1 = owned, 2 = another owner exists
-
-bool claimOwner(const wchar_t* name, SECURITY_ATTRIBUTES* sa) {
-    std::lock_guard<std::mutex> lock(g_ownerLock);
-    if (g_ownerState == 0) {
-        g_ownerMutex = CreateMutexW(sa, FALSE, name);
-        if (g_ownerMutex) {
-            const DWORD ownership = WaitForSingleObject(g_ownerMutex, 0);
-            g_ownerState =
-                (ownership == WAIT_OBJECT_0 || ownership == WAIT_ABANDONED) ? 1 : 2;
-            if (g_ownerState == 2) {
-                CloseHandle(g_ownerMutex);
-                g_ownerMutex = nullptr;
-            }
-        }
-    }
-    return g_ownerState == 1;
-}
+// CreateFileMappingW returning ERROR_ALREADY_EXISTS is the only arbitration
+// needed: the first APO instance initializes the section, every later instance
+// (another stream, another mode, another graph) attaches to it. Injection
+// ownership is elected separately through ControlBlock::apoOwnerId.
 
 std::size_t align64(std::size_t value) {
     return (value + 63) & ~std::size_t(63);
@@ -156,12 +136,6 @@ bool SharedSession::create(const SessionConfig& config, const SessionNames& name
 
     Security security;
     SECURITY_ATTRIBUTES* sa = security.get();
-
-    if (!claimOwner(names.owner, sa)) {
-        error = L"another sAPO instance already owns the injection session";
-        return false;
-    }
-
     const Layout layout = computeLayout(config);
     mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0,
                                   DWORD(layout.total), names.control);
@@ -206,12 +180,16 @@ bool SharedSession::create(const SessionConfig& config, const SessionNames& name
         format.channelMask = config.channelMask;
         writeFormat(*control_, format);
         control_->apoState.store(uint32_t(State::Attached), std::memory_order_release);
+    } else if (existing) {
+        // Never wipe a live section: another APO instance may be preparing it.
+        error = L"existing sAPO session is invalid";
+        return false;
     } else {
         initialize(config, layout.rawOffset, layout.voiceOffset,
                    layout.soundboardOffset, format);
     }
 
-    creator_ = true;
+    creator_ = !existing;
     return true;
 }
 

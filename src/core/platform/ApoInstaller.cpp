@@ -9,6 +9,7 @@
 #include <mmdeviceapi.h>             // defines DEFINE_PROPERTYKEY
 #include <functiondiscoverykeys_devpkey.h>
 #include <objbase.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <cstring>
@@ -40,9 +41,14 @@ constexpr wchar_t kDisableProtectedAudioDG[] = L"DisableProtectedAudioDG";
 // and uninstall restores the original value.
 constexpr wchar_t kDisableSysFxValue[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 
-// PKEY_FX_ModeEffectClsid (MFX): covers both DEFAULT and COMMUNICATIONS on a
-// capture endpoint. EFX is not available for capture; SFX multiplies
-// instances per client stream.
+// Capture endpoints are processed with stream effects: the Windows Audio
+// Engine instantiates SFX for every capture stream (this is the slot Equalizer
+// APO uses for microphones). MFX is render-side in practice, so SFX is the
+// primary slot; MFX is written as a fallback for unusual drivers.
+constexpr wchar_t kSfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
+constexpr wchar_t kSfxProcessingModesValue[] =
+    L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
+
 constexpr wchar_t kMfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
 
 // PKEY_MFX_ProcessingModes_Supported_For_Streaming. Without it the engine
@@ -54,6 +60,8 @@ constexpr wchar_t kModeCommunications[] = L"{98951333-B9CD-48B1-A0A3-FF40682D73F
 
 constexpr wchar_t kOurClsid[] = L"{28A46BDF-3981-4E38-A381-D525866304B0}";
 constexpr wchar_t kClsidKey[] = L"CLSID\\{28A46BDF-3981-4E38-A381-D525866304B0}";
+constexpr wchar_t kApoMetadataKey[] =
+    L"AudioEngine\\AudioProcessingObjects\\{28A46BDF-3981-4E38-A381-D525866304B0}";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -175,6 +183,40 @@ void describeDevice(IMMDevice* device, Endpoint& endpoint) {
     }
 }
 
+// Every active capture endpoint, with the user's chosen device first. The APO
+// is installed on all of them so switching microphones keeps working without
+// another elevated install.
+std::vector<Endpoint> collectEndpoints(const std::string& captureDevice) {
+    std::vector<Endpoint> result;
+    ComScope com;
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator)))) {
+        return result;
+    }
+
+    const std::wstring wanted = widen(captureDevice);
+    IMMDeviceCollection* collection = nullptr;
+    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection))) {
+        UINT count = 0;
+        collection->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+            IMMDevice* device = nullptr;
+            if (FAILED(collection->Item(i, &device))) continue;
+            Endpoint candidate;
+            describeDevice(device, candidate);
+            device->Release();
+            if (candidate.guid.empty()) continue;
+            if (!wanted.empty() && iequals(candidate.name, wanted)) result.insert(result.begin(), candidate);
+            else result.push_back(std::move(candidate));
+        }
+        collection->Release();
+    }
+    enumerator->Release();
+    return result;
+}
+
 Endpoint findEndpoint(const std::string& captureDevice) {
     Endpoint result;
     ComScope com;
@@ -239,6 +281,19 @@ struct RegValue {
 std::wstring fxKey(const std::wstring& captureGuid) {
     return std::wstring(kCaptureKeyBase) + captureGuid + L"\\FxProperties";
 }
+
+// Enables the endpoint's audio enhancements: the engine skips every sAPO when
+// this property (in FxProperties) is non-zero. Equalizer APO deletes it.
+constexpr wchar_t kDisableSysFxName[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
+// Every FxProperties value this installer may touch, in backup order.
+const wchar_t* const kFxSlots[] = {
+    L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5",  // SFX CLSID
+    L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},5",  // SFX processing modes
+    L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6",  // MFX CLSID
+    L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},6",  // MFX processing modes
+    kDisableSysFxName,                            // enable enhancements
+};
 
 std::wstring endpointPropertiesKey(const std::wstring& captureGuid) {
     return std::wstring(kCaptureKeyBase) + captureGuid + L"\\Properties";
@@ -448,6 +503,23 @@ HRESULT callDllServer(const fs::path& dll, const char* exportName) {
     return hr;
 }
 
+// The APO runs as LOCAL SERVICE and must be able to write its diagnostic log.
+// C:\ProgramData grants the interactive user read access, so the app and the
+// user can inspect the same file.
+void ensureLogDirectory() {
+    constexpr wchar_t kDir[] = L"C:\\ProgramData\\VoiceDeck";
+    CreateDirectoryW(kDir, nullptr);
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)(A;;0x1200a9;;;IU)",
+            SDDL_REVISION_1, &descriptor, nullptr)) {
+        return;
+    }
+    SetFileSecurityW(kDir, DACL_SECURITY_INFORMATION, descriptor);
+    LocalFree(descriptor);
+}
+
 bool runHidden(const std::wstring& commandLine, DWORD& exitCode) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -506,8 +578,11 @@ void printInfo(const Info& info) {
                 info.protectedAudioDisabled ? "disabled (sAPO mode)" : "enabled");
     std::printf("Enhancements     : %s\n",
                 info.enhancementsEnabled ? "enabled" : "disabled (Disable_SysFx=1)");
-    std::printf("MFX modes        : %s\n",
+    std::printf("FX modes         : %s\n",
                 info.processingModesConfigured ? "configured" : "not configured");
+    std::printf("APO metadata     : %s\n",
+                info.metadataRegistered ? "registered"
+                                        : "MISSING (engine will ignore the APO)");
     std::printf("Backup           : %s / %s\n",
                 info.hasBackup ? "endpoint saved" : "endpoint none",
                 info.hasAudioBackup ? "audio saved" : "audio none");
@@ -538,12 +613,18 @@ Info query(const std::string& captureDevice) {
     info.endpointName = endpoint.name;
     info.availableEndpoints = endpoint.available;
 
-    bool mfxRegistered = false;
+    bool slotRegistered = false;
     if (endpoint.found) {
-        const RegValue mfx = readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue);
-        if (mfx.present && mfx.type == REG_SZ) info.registeredClsid = mfx.stringValue;
-        mfxRegistered =
-            mfx.present && mfx.type == REG_SZ && iequals(mfx.stringValue, kOurClsid);
+        const std::wstring fx = fxKey(endpoint.guid);
+        const RegValue sfx = readValue(HKEY_LOCAL_MACHINE, fx, kSfxValue);
+        const RegValue mfx = readValue(HKEY_LOCAL_MACHINE, fx, kMfxValue);
+        const RegValue* active = nullptr;
+        if (sfx.present && sfx.type == REG_SZ && iequals(sfx.stringValue, kOurClsid))
+            active = &sfx;
+        else if (mfx.present && mfx.type == REG_SZ && iequals(mfx.stringValue, kOurClsid))
+            active = &mfx;
+        if (active) info.registeredClsid = active->stringValue;
+        slotRegistered = active != nullptr;
         info.hasBackup = fs::exists(manifestPath(endpoint.guid));
     }
 
@@ -551,6 +632,8 @@ Info query(const std::string& captureDevice) {
         readValue(HKEY_CLASSES_ROOT, std::wstring(kClsidKey) + L"\\InprocServer32", L"");
     info.dllPath = inproc.stringValue;
     info.dllPresent = !info.dllPath.empty() && fs::exists(info.dllPath);
+    info.metadataRegistered =
+        readValue(HKEY_CLASSES_ROOT, kApoMetadataKey, L"Flags").present;
 
     info.protectedAudioDisabled =
         readValue(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG).dwordValue == 1;
@@ -559,22 +642,30 @@ Info query(const std::string& captureDevice) {
         const RegValue sysFx = readValue(HKEY_LOCAL_MACHINE,
                                          endpointPropertiesKey(endpoint.guid),
                                          kDisableSysFxValue);
+        const RegValue sfxDisabled =
+            readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kDisableSysFxName);
         info.enhancementsEnabled = !(sysFx.present && sysFx.type == REG_DWORD &&
-                                     sysFx.dwordValue == 1);
-        const RegValue modes =
+                                     sysFx.dwordValue == 1) &&
+                                   !(sfxDisabled.present && sfxDisabled.type == REG_DWORD &&
+                                     sfxDisabled.dwordValue != 0);
+        const RegValue sfxModes =
+            readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kSfxProcessingModesValue);
+        const RegValue mfxModes =
             readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxProcessingModesValue);
-        info.processingModesConfigured = modes.present && modes.type == REG_MULTI_SZ;
+        info.processingModesConfigured =
+            (sfxModes.present && sfxModes.type == REG_MULTI_SZ) ||
+            (mfxModes.present && mfxModes.type == REG_MULTI_SZ);
     }
 
     // Fully usable only when the APO is registered, the DLL exists, the MFX
     // processing modes are published, enhancements are on and audiodg is
     // allowed to load unsigned APOs.
-    if (mfxRegistered && info.dllPresent) {
+    if (slotRegistered && info.dllPresent) {
         info.status = (info.processingModesConfigured && info.enhancementsEnabled &&
-                       info.protectedAudioDisabled)
+                       info.protectedAudioDisabled && info.metadataRegistered)
                           ? Status::Installed
                           : Status::NeedsRepair;
-    } else if (mfxRegistered || info.hasBackup || info.hasAudioBackup) {
+    } else if (slotRegistered || info.hasBackup || info.hasAudioBackup) {
         info.status = Status::NeedsRepair;
     } else {
         info.status = Status::NotInstalled;
@@ -589,11 +680,18 @@ int install(const std::string& captureDevice, bool restartService,
         return 5;
     }
 
-    const Endpoint endpoint = findEndpoint(captureDevice);
-    if (!endpoint.found) {
-        message = "capture endpoint not found";
-        for (const auto& name : endpoint.available) message += "\n  available: " + narrow(name);
-        return 2;
+    // The named device may be unplugged; register every endpoint that exists
+    // instead of failing, so the install still leaves the machine working.
+    Endpoint probe = findEndpoint(captureDevice);
+    if (!probe.found) {
+        const auto all = collectEndpoints({});
+        if (all.empty()) {
+            message = "no active capture endpoint found";
+            for (const auto& name : probe.available) message += "\n  available: " + narrow(name);
+            return 2;
+        }
+        probe = all.front();
+        message = "requested capture endpoint not found; registering all active ones";
     }
 
     const fs::path dll = exeDir() / L"VoicedeckAPO.dll";
@@ -602,45 +700,14 @@ int install(const std::string& captureDevice, bool restartService,
         return 3;
     }
 
-    // Keep the original values: reinstall/repair must never overwrite the
-    // first backup with our own CLSID.
-    const fs::path manifestFile = manifestPath(endpoint.guid);
-    nlohmann::json manifest;
-    bool writeManifest = false;
-    if (fs::exists(manifestFile)) {
-        if (!readJson(manifestFile, manifest)) {
-            message = "existing sAPO backup is unreadable - uninstall or restore it manually";
-            return 4;
-        }
-        if (manifest.value("version", 1) < 2) {
-            // v1 never touched processing modes, so the current value is still
-            // the original one.
-            if (!manifest.contains("mfxModes")) {
-                manifest["mfxModes"] =
-                    toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid),
-                                     kMfxProcessingModesValue));
-            }
-            manifest["version"] = 2;
-            writeManifest = true;
-        }
-    } else {
-        manifest["version"] = 2;
-        manifest["endpointId"] = narrow(endpoint.id);
-        manifest["endpointName"] = narrow(endpoint.name);
-        manifest["captureGuid"] = narrow(endpoint.guid);
-        manifest["mfxName"] = narrow(kMfxValue);
-        manifest["mfx"] =
-            toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue));
-        manifest["disableSysFx"] = toJson(
-            readValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(endpoint.guid),
-                      kDisableSysFxValue));
-        manifest["mfxModes"] = toJson(
-            readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxProcessingModesValue));
-        writeManifest = true;
-    }
-    if (writeManifest && !writeJson(manifestFile, manifest)) {
-        message = "failed to write the registry backup";
-        return 4;
+    ensureLogDirectory();
+
+    // COM registration once for the machine (CLSID + the AudioEngine metadata
+    // the audio engine requires before it will load the APO at all).
+    const HRESULT com = callDllServer(dll, "DllRegisterServer");
+    if (FAILED(com)) {
+        message = "DllRegisterServer failed (HRESULT " + std::to_string(uint32_t(com)) + ")";
+        return 6;
     }
 
     if (!fs::exists(audioBackupPath())) {
@@ -652,43 +719,83 @@ int install(const std::string& captureDevice, bool restartService,
             return 4;
         }
     }
-
-    const HRESULT com = callDllServer(dll, "DllRegisterServer");
-    if (FAILED(com)) {
-        message = "DllRegisterServer failed";
-        return 6;
-    }
-
-    if (!writeString(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue, kOurClsid)) {
-        message = "failed to write the MFX value";
-        return 6;
-    }
-    if (!writeMultiString(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid),
-                          kMfxProcessingModesValue,
-                          {kModeDefault, kModeCommunications})) {
-        message = "failed to write the MFX processing modes";
-        return 6;
-    }
     if (!writeDword(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG, 1)) {
         message = "failed to disable protected audio";
         return 6;
     }
-    // Re-enable audio enhancements (0): the engine skips every sAPO when this
-    // endpoint property is 1, which Windows sets after repeated APO failures.
-    writeDword(HKEY_LOCAL_MACHINE, endpointPropertiesKey(endpoint.guid),
-               kDisableSysFxValue, 0);
+
+    // Install on every capture endpoint: this is the "install once" part, so
+    // switching microphones later needs no second UAC prompt.
+    const std::vector<Endpoint> targets = collectEndpoints(captureDevice);
+    std::string installed;
+    for (const Endpoint& target : targets) {
+        const fs::path manifestFile = manifestPath(target.guid);
+        nlohmann::json manifest;
+        if (fs::exists(manifestFile)) {
+            if (!readJson(manifestFile, manifest)) {
+                message = "existing sAPO backup is unreadable - uninstall or restore it manually";
+                return 4;
+            }
+            if (manifest.value("version", 1) < 3) {
+                // Older manifests stored individual keys only; keep them so
+                // uninstall stays able to restore v1/v2 backups.
+                manifest["version"] = 3;
+                if (!manifest.contains("values")) manifest["values"] = nlohmann::json::object();
+                if (!writeJson(manifestFile, manifest)) {
+                    message = "failed to update the registry backup";
+                    return 4;
+                }
+            }
+        } else {
+            manifest["version"] = 3;
+            manifest["endpointId"] = narrow(target.id);
+            manifest["endpointName"] = narrow(target.name);
+            manifest["captureGuid"] = narrow(target.guid);
+            manifest["values"] = nlohmann::json::object();
+            for (const wchar_t* slot : kFxSlots) {
+                manifest["values"][narrow(slot)] =
+                    toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(target.guid), slot));
+            }
+            manifest["endpointProperties"] = nlohmann::json::object();
+            manifest["endpointProperties"][narrow(kDisableSysFxValue)] = toJson(
+                readValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(target.guid),
+                          kDisableSysFxValue));
+            if (!writeJson(manifestFile, manifest)) {
+                message = "failed to write the registry backup";
+                return 4;
+            }
+        }
+
+        const std::wstring fx = fxKey(target.guid);
+        if (!writeString(HKEY_LOCAL_MACHINE, fx, kSfxValue, kOurClsid) ||
+            !writeMultiString(HKEY_LOCAL_MACHINE, fx, kSfxProcessingModesValue,
+                              {kModeDefault, kModeCommunications})) {
+            message = "failed to register the SFX stream effect";
+            return 6;
+        }
+        // MFX is render-side in practice; writing it as well keeps unusual
+        // drivers working. Injection ownership prevents double mixing.
+        writeString(HKEY_LOCAL_MACHINE, fx, kMfxValue, kOurClsid);
+        writeMultiString(HKEY_LOCAL_MACHINE, fx, kMfxProcessingModesValue,
+                         {kModeDefault, kModeCommunications});
+
+        // Force-enable enhancements: the engine skips every sAPO while this
+        // is non-zero, and Windows sets it after repeated APO failures.
+        deleteValue(HKEY_LOCAL_MACHINE, fx, kDisableSysFxName);
+        writeDword(HKEY_LOCAL_MACHINE, endpointPropertiesKey(target.guid),
+                   kDisableSysFxValue, 0);
+
+        if (!installed.empty()) installed += ", ";
+        installed += narrow(target.name);
+    }
 
     if (restartService) restartAudioService();
 
-    message = "sAPO registered for '" + narrow(endpoint.name) + "'";
-    const RegValue composite = readValue(
-        HKEY_LOCAL_MACHINE,
-        fxKey(endpoint.guid),
-        L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14");
-    if (composite.present) {
-        message += "\nwarning: the driver already defines a composite MFX chain "
-                   "(PKEY_CompositeFX_ModeEffectClsid); verify that the APO is "
-                   "actually in the chain";
+    const std::string summary = "sAPO registered for " + std::to_string(targets.size()) +
+                                " capture endpoint(s): " + installed;
+    message = message.empty() ? summary : message + "\n" + summary;
+    if (targets.size() > 1) {
+        message += "\nmicrophone switching now works without another install";
     }
     message += "\nnote: protected (DRM) audio is disabled while sAPO is installed";
     return 0;
@@ -709,16 +816,40 @@ int uninstall(bool restartService, std::string& message) {
         const std::wstring captureGuid = widen(manifest.value("captureGuid", ""));
         if (captureGuid.empty()) continue;
 
-        const RegValue original = fromJson(manifest.at("mfx"));
-        if (restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid), kMfxValue, original)) {
-            if (manifest.contains("disableSysFx")) {
-                restoreValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(captureGuid),
-                             kDisableSysFxValue, fromJson(manifest.at("disableSysFx")));
+        bool ok = true;
+        if (manifest.contains("values")) {
+            // v3: every slot we may have written.
+            for (const auto& [name, value] : manifest.at("values").items()) {
+                ok = restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid), widen(name),
+                                  fromJson(value)) && ok;
+            }
+            if (manifest.contains("endpointProperties")) {
+                for (const auto& [name, value] :
+                     manifest.at("endpointProperties").items()) {
+                    ok = restoreValue(HKEY_LOCAL_MACHINE,
+                                      endpointPropertiesKey(captureGuid), widen(name),
+                                      fromJson(value)) && ok;
+                }
+            }
+        } else {
+            // v1/v2 backups stored the MFX values individually.
+            if (manifest.contains("mfx")) {
+                ok = restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid), kMfxValue,
+                                  fromJson(manifest.at("mfx"))) && ok;
             }
             if (manifest.contains("mfxModes")) {
-                restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid),
-                             kMfxProcessingModesValue, fromJson(manifest.at("mfxModes")));
+                ok = restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid),
+                                  kMfxProcessingModesValue,
+                                  fromJson(manifest.at("mfxModes"))) && ok;
             }
+            if (manifest.contains("disableSysFx")) {
+                ok = restoreValue(HKEY_LOCAL_MACHINE,
+                                  endpointPropertiesKey(captureGuid), kDisableSysFxValue,
+                                  fromJson(manifest.at("disableSysFx"))) && ok;
+            }
+        }
+
+        if (ok) {
             ++restored;
             std::error_code ec;
             fs::remove(manifestFile, ec);

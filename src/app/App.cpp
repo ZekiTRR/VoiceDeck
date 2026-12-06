@@ -180,6 +180,17 @@ void App::init() {
         }
     }
     const bool wantApo = settings.outputMode == "apo";
+    // Self-heal: a driver update or a newly plugged microphone can drop the
+    // registration. An elevated copy restores it silently, so the user really
+    // only "installs once".
+    if (wantApo && !apoInstalled(true) && isElevated()) {
+        std::string repair;
+        if (apo::install(settings.captureDevice, false, repair) == 0) {
+            log::info("sAPO registration restored: %s", repair.c_str());
+        } else {
+            log::warn("sAPO auto-repair failed: %s", repair.c_str());
+        }
+    }
     if (wantApo && apoInstalled(true)) {
         if (!engine.startApo(err))
             log::warn("failed to start sAPO mode: %s", err.c_str());

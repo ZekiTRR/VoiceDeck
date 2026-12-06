@@ -202,6 +202,9 @@ struct alignas(64) ControlBlock {
 | UAC-поток установки/удаления из UI (`runElevatedAndWait`) | `Elevation`, `UiApp`, `web/` | собрано, требует UAC-теста |
 | Гейт режима по факту регистрации + fallback на кабель | `App::setOutputMode`/`init` | проверено на NOT INSTALLED |
 | Реальный статус подключения `apoAttached` | `AudioEngine` | собрано |
+| Метаданные `AudioEngine\AudioProcessingObjects` + SFX-слот | `ApoFactory`, `ApoInstaller` | собрано |
+| Установка на все микрофоны + авто-починка при запуске от админа | `ApoInstaller`, `App` | собрано |
+| Диагностический лог `C:\ProgramData\VoiceDeck\apo.log` | `ApoDiagnostics.hpp` | собрано |
 
 APO реализует весь RT-контракт: `APOProcess` не аллоцирует, не лочит, не читает
 реестр и не бросает исключений; `SetEvent` вызывается только при
@@ -222,6 +225,19 @@ APO реализует весь RT-контракт: `APOProcess` не алло�
   `CRegAPOProperties<N>`).
 - Аудиодвижок признаёт DLL sAPO только при реализации
   `IAudioSystemEffects` (у нас `IAudioSystemEffects2` + `GetEffectsList`).
+- Кроме `HKCR\CLSID\{...}` обязателен ключ метаданных
+  `HKCR\AudioEngine\AudioProcessingObjects\{CLSID}` (`Flags`,
+  `NumAPOInterfaces`, `APOInterface0`, лимиты соединений). Без него движок
+  игнорирует APO, даже если `FxProperties` заполнен правильно.
+- Для устройств записи движок поднимает **SFX** (`,5`), а не MFX: именно так
+  регистрирует микрофоны Equalizer APO. `PKEY_*_ProcessingModes_Supported_For_Streaming`
+  (`,5`) обязателен, иначе APO считается discovery-only.
+- На Win11 `Initialize` приходит с `APOInitSystemEffects3`; базовая реализация
+  WDK знает только v1/v2 и отвергает такой размер, из-за чего APO молча
+  выпадает из графа. Наша реализация валидирует общий заголовок и принимает
+  любую версию.
+- Несколько инстансов (SFX на каждый поток) делят одну секцию; инъекцию ведёт
+  ровно один — выборы через `apoOwnerId`/`apoOwnerTick`.
 - `PKEY_AudioEndpoint_Disable_SysFx` (`{1da5d803-...},5`) отключает все sAPO;
   Windows сама ставит 1 после 10 сбоев APO. Установщик бэкапит и сбрасывает его
   в 0, удаление восстанавливает.

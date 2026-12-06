@@ -24,7 +24,7 @@ struct SessionConfig {
 struct SessionNames {
     const wchar_t* control = kControlName;
     const wchar_t* event = kDataEventName;
-    const wchar_t* owner = kOwnerMutexName;
+    const wchar_t* owner = kOwnerMutexName; // reserved, no longer used
 };
 
 // Sample rate/channels within bounds and every capacity a power of two.

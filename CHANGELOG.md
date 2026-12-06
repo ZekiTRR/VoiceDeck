@@ -7,7 +7,9 @@
 - Settings: "Output mode" selector (virtual cable / direct microphone), persisted in `settings.json`; `mode cable|apo` in the CLI.
 - Installer/uninstaller: `--apo status|install|repair|uninstall`, MFX-slot registration, registry backup/restore under `data\apo\`, protected-audio handling and `Audiosrv` restart.
 - APO builds are optional: `-DVOICEDECK_ENABLE_APO=ON` (requires the WDK).
-- Known limits: one microphone endpoint, DRM audio is unavailable while enabled, and the sAPO mode needs the APO installed by an administrator.
+- Registered on every capture endpoint at install time, so switching microphones needs no second UAC; an elevated launch repairs a lost registration automatically.
+- Diagnostics: the APO writes `C:\ProgramData\VoiceDeck\apo.log`; `--apo status` reports the AudioEngine metadata and the selected BAPO slot.
+- Known limits: DRM audio is unavailable while enabled, and the sAPO mode needs the APO installed by an administrator once.
 
 ---
 

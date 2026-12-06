@@ -38,6 +38,11 @@ public:
     STDMETHOD(IsOutputFormatSupported)(IAudioMediaType* pInputFormat,
                                        IAudioMediaType* pRequestedOutputFormat,
                                        IAudioMediaType** ppSupportedOutputFormat) override;
+    // Windows 10 passes APOInitSystemEffects, Windows 11 APOInitSystemEffects2
+    // or 3. The WDK base class only validates the first two layouts and
+    // silently rejects the larger struct, which drops the APO from the graph.
+    // We validate the common header and accept every size.
+    STDMETHOD(Initialize)(UINT32 cbDataSize, BYTE* pbyData) override;
     STDMETHOD(GetLatency)(HNSTIME* pTime) override;
     STDMETHOD(LockForProcess)(UINT32 u32NumInputConnections,
                               APO_CONNECTION_DESCRIPTOR** ppInputConnections,
@@ -62,6 +67,7 @@ private:
 
     std::atomic<ULONG> refs_{1};
     UINT32 samplesPerFrame_ = 0;
+    UINT32 framesAtLock_ = 0;
 
     // sAPO bridge. Rings are optional: without a session the APO stays a
     // transparent passthrough.
@@ -78,6 +84,16 @@ private:
     std::uint32_t lastWorkerHeartbeat_ = 0;
     std::uint64_t framesSinceHeartbeat_ = 0;
     bool bypass_ = true;
+
+    // The audio engine may instantiate several APOs for one endpoint (SFX per
+    // stream, MFX per mode). Only one may inject; see ControlBlock::apoOwnerId.
+    std::uint32_t instanceId_ = 0;
+    std::uint32_t lastOwnerTick_ = 0;
+    std::uint64_t framesSinceOwnerTick_ = 0;
+    bool owner_ = false;
+
+    void electOwner() noexcept;
+    void updateOwnership(UINT32 frames) noexcept;
 
     std::atomic<std::uint64_t> processCalls_{0};
 };

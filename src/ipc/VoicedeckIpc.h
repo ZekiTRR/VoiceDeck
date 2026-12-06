@@ -76,6 +76,13 @@ struct alignas(64) ControlBlock {
     // ------------------------------------------------------------------
     alignas(64) std::atomic<uint32_t> apoState{0};
     std::atomic<uint32_t> apoHeartbeat{0}; // ++ on every APOProcess
+    // The engine may instantiate several APOs for one endpoint (SFX per
+    // stream + MFX per mode). Exactly one instance may inject: it publishes
+    // its id and advances the owner tick; others stay passthrough and take
+    // over only if the owner goes silent.
+    std::atomic<uint32_t> apoOwnerId{0};
+    std::atomic<uint32_t> apoOwnerTick{0};
+    std::atomic<uint64_t> apoOwnerFrames{0};
     std::atomic<uint64_t> apoFrames{0};
     std::atomic<uint32_t> bypassGen{0};
     std::atomic<uint32_t> apoStatus{0};

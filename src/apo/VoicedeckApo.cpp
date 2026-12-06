@@ -1,5 +1,6 @@
 #include "apo/VoicedeckApo.hpp"
 
+#include "apo/ApoDiagnostics.hpp"
 #include "apo/ApoGuids.h"
 
 #include <audiomediatype.h>
@@ -35,6 +36,11 @@ const CRegAPOProperties<1> g_regProps(
 
 // Offer the same stream as IEEE float so the audio engine can insert its
 // format converter. Called only outside the real-time path.
+std::uint32_t nextInstanceId() {
+    static std::atomic<std::uint32_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 HRESULT suggestFloatFormat(const UNCOMPRESSEDAUDIOFORMAT& format, IAudioMediaType** out) {
     if (!out) return S_OK;
     UNCOMPRESSEDAUDIOFORMAT closest = format;
@@ -115,8 +121,12 @@ HRESULT VoicedeckApo::IsInputFormatSupported(IAudioMediaType* pOutputFormat,
         return S_FALSE;
     }
 
-    return CBaseAudioProcessingObject::IsInputFormatSupported(
+    const HRESULT base = CBaseAudioProcessingObject::IsInputFormatSupported(
         pOutputFormat, pRequestedInputFormat, ppSupportedInputFormat);
+    vd::apo::diag::logLine(L"IsInputFormatSupported: %u Hz, %u ch, f32 -> 0x%08X",
+                           UINT32(format.fFramesPerSecond + 0.5f),
+                           format.dwSamplesPerFrame, UINT32(base));
+    return base;
 }
 
 HRESULT VoicedeckApo::IsOutputFormatSupported(IAudioMediaType* pInputFormat,
@@ -155,6 +165,30 @@ HRESULT VoicedeckApo::IsOutputFormatSupported(IAudioMediaType* pInputFormat,
         pInputFormat, pRequestedOutputFormat, ppSupportedOutputFormat);
 }
 
+HRESULT VoicedeckApo::Initialize(UINT32 cbDataSize, BYTE* pbyData) {
+    if (!pbyData || cbDataSize < sizeof(APOInitBaseStruct)) {
+        vd::apo::diag::logLine(L"Initialize rejected: buffer %u bytes", cbDataSize);
+        return E_INVALIDARG;
+    }
+
+    const auto* init = reinterpret_cast<const APOInitBaseStruct*>(pbyData);
+    if (init->cbSize < sizeof(APOInitBaseStruct)) {
+        vd::apo::diag::logLine(L"Initialize rejected: cbSize %u", init->cbSize);
+        return E_INVALIDARG;
+    }
+    if (!IsEqualGUID(init->clsid, CLSID_VoicedeckApo)) {
+        vd::apo::diag::logLine(L"Initialize rejected: foreign CLSID");
+        return E_INVALIDARG;
+    }
+
+    // Extra fields (service provider, discovery flag, processing mode) are not
+    // needed: the APO learns everything else from LockForProcess.
+    m_bIsInitialized = true;
+    vd::apo::diag::logLine(L"Initialize ok (payload %u, cbSize %u)", cbDataSize,
+                           init->cbSize);
+    return S_OK;
+}
+
 HRESULT VoicedeckApo::GetLatency(HNSTIME* pTime) {
     if (!pTime) return E_POINTER;
     *pTime = 0; // APOs must not report latency; buffering lives outside.
@@ -187,8 +221,12 @@ HRESULT VoicedeckApo::LockForProcess(UINT32 u32NumInputConnections,
     if (FAILED(hr)) return hr;
 
     samplesPerFrame_ = GetSamplesPerFrame();
+    framesAtLock_ = (ppInputConnections && ppInputConnections[0])
+                        ? ppInputConnections[0]->u32MaxFrameCount
+                        : 0;
     if (!samplesPerFrame_ || !ppInputConnections || !ppInputConnections[0] ||
         !ppInputConnections[0]->pFormat) {
+        vd::apo::diag::logLine(L"LockForProcess: invalid connection descriptors");
         return E_UNEXPECTED;
     }
 
@@ -220,12 +258,27 @@ HRESULT VoicedeckApo::LockForProcess(UINT32 u32NumInputConnections,
             session_.control().workerHeartbeat.load(std::memory_order_acquire);
         framesSinceHeartbeat_ = 0;
         bypass_ = true;
+
+        // The engine creates SFX for every stream and MFX once per mode, and
+        // the newest instance is the one that ended up last in the chain.
+        instanceId_ = nextInstanceId();
+        lastOwnerTick_ = session_.control().apoOwnerTick.load(std::memory_order_acquire);
+        framesSinceOwnerTick_ = 0;
+        owner_ = true;
+        session_.control().apoOwnerId.store(instanceId_, std::memory_order_release);
+        session_.control().apoOwnerTick.store(lastOwnerTick_ + 1,
+                                              std::memory_order_release);
         session_.control().apoStatus.store(0, std::memory_order_relaxed);
+        vd::apo::diag::logLine(L"session attached (instance %u, owner)", instanceId_);
     } else {
         // No injection session (another instance owns it, or creation failed):
         // stay a transparent APO instead of breaking the microphone.
         bypass_ = true;
+        vd::apo::diag::logLine(L"LockForProcess: session unavailable (%ls), passthrough",
+                               error.c_str());
     }
+    vd::apo::diag::logLine(L"LockForProcess: %u Hz, %u ch, %u frames",
+                           sampleRate_, samplesPerFrame_, framesAtLock_);
     return S_OK;
 }
 
@@ -243,6 +296,8 @@ HRESULT VoicedeckApo::UnlockForProcess() {
     bypass_ = true;
     samplesPerFrame_ = 0;
     sampleRate_ = 0;
+    framesAtLock_ = 0;
+    vd::apo::diag::logLine(L"UnlockForProcess");
     return CBaseAudioProcessingObject::UnlockForProcess();
 }
 
@@ -328,7 +383,9 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
     if (silent) std::memset(out, 0, samples * sizeof(float));
     else std::memmove(out, in, samples * sizeof(float));
 
-    if (!bypass_) {
+    updateOwnership(frames);
+
+    if (!bypass_ && owner_) {
         applyVoice(out, frames);
         applySoundboard(out, frames);
     } else {
@@ -343,6 +400,46 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
     control.apoFrames.fetch_add(frames, std::memory_order_relaxed);
     control.apoHeartbeat.fetch_add(1, std::memory_order_relaxed);
     processCalls_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void VoicedeckApo::electOwner() noexcept {
+    vd::ipc::ControlBlock& control = session_.control();
+    instanceId_ = nextInstanceId();
+    owner_ = true;
+    lastOwnerTick_ = control.apoOwnerTick.load(std::memory_order_acquire);
+    framesSinceOwnerTick_ = 0;
+    control.apoOwnerId.store(instanceId_, std::memory_order_release);
+    control.apoOwnerTick.fetch_add(1, std::memory_order_release);
+}
+
+void VoicedeckApo::updateOwnership(UINT32 frames) noexcept {
+    if (!session_.valid()) return;
+    vd::ipc::ControlBlock& control = session_.control();
+    const std::uint32_t tick = control.apoOwnerTick.load(std::memory_order_acquire);
+    const std::uint32_t ownerId = control.apoOwnerId.load(std::memory_order_acquire);
+
+    if (owner_ && ownerId != instanceId_) {
+        // Another instance took over; stop injecting to avoid double mixing.
+        owner_ = false;
+        wetGain_ = 0.0f;
+        soundboardGain_ = 0.0f;
+    }
+
+    if (tick != lastOwnerTick_) {
+        lastOwnerTick_ = tick;
+        framesSinceOwnerTick_ = 0;
+        return;
+    }
+
+    framesSinceOwnerTick_ += frames;
+    if (!owner_ && framesSinceOwnerTick_ > std::uint64_t(sampleRate_) / 2) {
+        // The current owner has been silent for 500 ms: take over. Happens when
+        // a stream reuses one instance while another one held the claim.
+        electOwner();
+        lastWorkerHeartbeat_ =
+            control.workerHeartbeat.load(std::memory_order_acquire);
+        framesSinceHeartbeat_ = 0;
+    }
 }
 
 void VoicedeckApo::applyVoice(float* out, UINT32 frames) noexcept {
