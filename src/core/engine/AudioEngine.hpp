@@ -244,6 +244,9 @@ private:
 
     // sAPO worker internals.
     void apoWorkerLoop();
+    // Keeps the DSP graph, command queue and monitor running while the APO
+    // endpoint is idle or the session is not attached yet.
+    void apoIdleTick();
     bool apoAttach(std::wstring& error);
     void apoDetach();
     void apoConfigure(std::uint32_t sampleRate, std::uint16_t channels);
@@ -309,6 +312,8 @@ private:
     std::uint16_t apoDeviceChannels_ = 0;
     std::atomic<double> apoLatencyMs_{0.0}; // UI-readable estimate
     std::size_t apoReadFrames_ = 0;
+    std::uint64_t apoLastTickMs_ = 0;
+    std::vector<float> apoIdleSilence_;
     std::vector<float> apoRawDev_;
     std::vector<float> apoRawStereo_;
     std::vector<float> apoRaw48_;

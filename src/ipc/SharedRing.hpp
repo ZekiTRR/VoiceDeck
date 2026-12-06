@@ -59,6 +59,25 @@ public:
         return count;
     }
 
+    // Writes zeros without a source buffer: silent microphone input still has
+    // to advance the worker's clock.
+    std::size_t writeSilence(std::size_t count) noexcept {
+        const uint64_t write = control_.writePos.load(std::memory_order_relaxed);
+        const uint64_t read = control_.readPos.load(std::memory_order_acquire);
+        const std::size_t free = std::size_t(control_.capacitySamples - (write - read));
+        count = std::min(count, free);
+
+        const std::size_t index = std::size_t(write) & mask_;
+        const std::size_t first =
+            std::min(count, std::size_t(control_.capacitySamples) - index);
+        std::memset(data_ + index, 0, first * sizeof(float));
+        if (count > first) {
+            std::memset(data_, 0, (count - first) * sizeof(float));
+        }
+        control_.writePos.store(write + count, std::memory_order_release);
+        return count;
+    }
+
 private:
     RingControl& control_;
     float* data_;

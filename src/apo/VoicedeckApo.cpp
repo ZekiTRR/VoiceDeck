@@ -247,18 +247,20 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
     APO_CONNECTION_PROPERTY& output = *ppOutputConnections[0];
     const UINT32 frames = input.u32ValidFrameCount;
     output.u32ValidFrameCount = frames;
+    if (!frames || !output.pBuffer) return;
 
-    if (input.u32BufferFlags == BUFFER_SILENT || !input.pBuffer || !frames) {
-        output.u32BufferFlags = BUFFER_SILENT;
-        return;
-    }
-    if (!output.pBuffer) return;
-
-    const auto* in = reinterpret_cast<const float*>(input.pBuffer);
+    // A silent microphone must not stop the soundboard: the rings are still
+    // mixed and the worker still gets a clock tick (zeros).
+    const bool silent = input.u32BufferFlags == BUFFER_SILENT || !input.pBuffer;
+    const auto* in = silent ? nullptr : reinterpret_cast<const float*>(input.pBuffer);
     auto* out = reinterpret_cast<float*>(output.pBuffer);
     const std::size_t samples = std::size_t(frames) * samplesPerFrame_;
 
     if (!session_.valid() || !rawRing_ || !voiceRing_ || !soundboardRing_) {
+        if (silent) {
+            output.u32BufferFlags = BUFFER_SILENT;
+            return;
+        }
         std::memmove(out, in, samples * sizeof(float));
         output.u32BufferFlags = BUFFER_VALID;
         return;
@@ -268,7 +270,9 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
 
     // Raw microphone to the worker. The ring is bounded: a dead worker only
     // causes drops, never unbounded writes or blocking.
-    if (rawRing_->write(in, samples) != samples) {
+    const std::size_t written =
+        silent ? rawRing_->writeSilence(samples) : rawRing_->write(in, samples);
+    if (written != samples) {
         control.overrunRaw.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -301,7 +305,8 @@ void VoicedeckApo::APOProcess(UINT32 u32NumInputConnections,
         }
     }
 
-    std::memmove(out, in, samples * sizeof(float));
+    if (silent) std::memset(out, 0, samples * sizeof(float));
+    else std::memmove(out, in, samples * sizeof(float));
 
     if (!bypass_) {
         applyVoice(out, frames);

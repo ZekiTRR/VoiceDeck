@@ -66,6 +66,7 @@ bool AudioEngine::init() {
 }
 
 void AudioEngine::shutdown() {
+    stopApo();
     stopDevices();
     captureManager_.shutdown();
     queue_.stop();
@@ -1036,6 +1037,9 @@ bool AudioEngine::startApo(std::string& err) {
 
     apoWet_ = false;
     apoLatencyMs_.store(0.0, std::memory_order_relaxed);
+    apoLastTickMs_ = 0;
+    apoIdleSilence_.assign(kMaxBlockFrames * kChannels, 0.0f);
+    if (apoMix48_.empty()) apoMix48_.assign(kMaxBlockFrames * kChannels, 0.0f);
     apoQuit_.store(false, std::memory_order_relaxed);
     apoRunning_.store(true, std::memory_order_release);
     running_.store(true, std::memory_order_relaxed);
@@ -1059,6 +1063,27 @@ void AudioEngine::stopApo() {
     }
     if (apoSession_) apoSession_->close();
     apoReleaseResamplers();
+    apoLastTickMs_ = 0;
+}
+
+void AudioEngine::apoIdleTick() {
+    // Render in real time even when the APO endpoint is idle: the command
+    // queue, soundboard voices, preview and monitor must keep working.
+    const ULONGLONG now = GetTickCount64();
+    std::size_t frames = 480;
+    if (apoLastTickMs_ != 0) {
+        const ULONGLONG elapsed = now - apoLastTickMs_;
+        const std::size_t elapsedFrames = std::size_t(std::min<std::uint64_t>(
+            kMaxBlockFrames, elapsed * kSampleRate / 1000));
+        if (elapsedFrames) frames = elapsedFrames;
+    }
+    apoLastTickMs_ = now;
+
+    micRing_.write(apoIdleSilence_.data(), frames * kChannels);
+    renderBlock(apoMix48_.data(), frames);
+    playTicks_.fetch_add(1, std::memory_order_relaxed);
+    playFramesTotal_.fetch_add(frames, std::memory_order_relaxed);
+    Sleep(10);
 }
 
 void AudioEngine::apoWorkerLoop() {
@@ -1067,14 +1092,19 @@ void AudioEngine::apoWorkerLoop() {
     std::wstring error;
     std::uint32_t formatCheck = 0;
 
+    std::uint32_t retry = 0;
     while (!apoQuit_.load(std::memory_order_relaxed)) {
-        if (!apoSession_ || !apoSession_->valid() || !apoClient_ ||
-            !apoClient_->attached()) {
-            apoDetach();
-            if (!apoAttach(error)) {
-                Sleep(250); // the APO is loaded when the mic endpoint is used
-                continue;
+        const bool attached = apoSession_ && apoSession_->valid() && apoClient_ &&
+                              apoClient_->attached();
+        if (!attached) {
+            // The APO is loaded when the microphone endpoint is used; retry
+            // about every 250 ms without stalling the rest of the graph.
+            if ((retry++ % 25) == 0) {
+                apoDetach();
+                apoAttach(error);
             }
+            apoIdleTick();
+            continue;
         }
 
         ipc::FormatDesc format{};
@@ -1085,7 +1115,10 @@ void AudioEngine::apoWorkerLoop() {
             continue;
         }
 
-        if (!apoClient_->waitForData(100)) continue;
+        if (!apoClient_->waitForData(10)) {
+            apoIdleTick();
+            continue;
+        }
         if (!apoResamplersReady_) continue;
 
         const std::size_t channels = apoDeviceChannels_;

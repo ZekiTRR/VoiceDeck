@@ -239,8 +239,14 @@ int wmain(int argc, wchar_t** argv) {
     silentOutput.u32Signature = APO_CONNECTION_PROPERTY_SIGNATURE;
     APO_CONNECTION_PROPERTY* silentInputs[] = {&silentInput};
     APO_CONNECTION_PROPERTY* silentOutputs[] = {&silentOutput};
+    std::fill(output.begin(), output.end(), 1.0f);
     realtime->APOProcess(1, silentInputs, 1, silentOutputs);
-    ok = ok && silentOutput.u32BufferFlags == BUFFER_SILENT;
+    // With a live session the APO still mixes the (empty) rings, so the output
+    // is valid zeros; without a session it can short-circuit to SILENT.
+    const bool silentZeros = std::all_of(output.begin(), output.end(),
+                                         [](float value) { return value == 0.0f; });
+    ok = ok && (silentOutput.u32BufferFlags == BUFFER_SILENT ||
+                (silentOutput.u32BufferFlags == BUFFER_VALID && silentZeros));
 
     hr = configuration->UnlockForProcess();
     ok = ok && SUCCEEDED(hr);
