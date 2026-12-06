@@ -1,0 +1,652 @@
+#include "core/platform/ApoInstaller.hpp"
+
+#include "core/platform/Elevation.hpp"
+#include "core/settings/Settings.hpp"
+
+#include "nlohmann/json.hpp"
+
+#include <windows.h>
+#include <mmdeviceapi.h>             // defines DEFINE_PROPERTYKEY
+#include <functiondiscoverykeys_devpkey.h>
+#include <objbase.h>
+
+#include <algorithm>
+#include <cwchar>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace vd::apo {
+namespace {
+
+namespace fs = std::filesystem;
+
+// ---------------------------------------------------------------------------
+// Registry constants (see docs/apo/PLAN.md)
+// ---------------------------------------------------------------------------
+
+constexpr wchar_t kCaptureKeyBase[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\";
+constexpr wchar_t kAudioKey[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+constexpr wchar_t kDisableProtectedAudioDG[] = L"DisableProtectedAudioDG";
+
+// PKEY_FX_ModeEffectClsid (MFX): covers both DEFAULT and COMMUNICATIONS on a
+// capture endpoint. EFX is not available for capture; SFX multiplies
+// instances per client stream.
+constexpr wchar_t kMfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
+
+constexpr wchar_t kOurClsid[] = L"{28A46BDF-3981-4E38-A381-D525866304B0}";
+constexpr wchar_t kClsidKey[] = L"CLSID\\{28A46BDF-3981-4E38-A381-D525866304B0}";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring out(std::size_t(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), len);
+    return out;
+}
+
+std::string narrow(const std::wstring& s) {
+    if (s.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()),
+                                       nullptr, 0, nullptr, nullptr);
+    std::string out(std::size_t(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), out.data(), len,
+                        nullptr, nullptr);
+    return out;
+}
+
+bool iequals(const std::wstring& a, const std::wstring& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+    }
+    return true;
+}
+
+fs::path exeDir() {
+    wchar_t path[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return fs::current_path();
+    return fs::path(path).parent_path();
+}
+
+fs::path apoDataDir() {
+    return Settings::appDataDir() / "apo";
+}
+
+fs::path manifestPath(const std::wstring& captureGuid) {
+    return apoDataDir() / (L"backup-" + captureGuid + L".json");
+}
+
+fs::path audioBackupPath() {
+    return apoDataDir() / "audio-backup.json";
+}
+
+std::vector<fs::path> listManifests() {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(apoDataDir(), ec)) {
+        const std::wstring name = entry.path().filename().wstring();
+        if (name.rfind(L"backup-", 0) == 0 && entry.path().extension() == L".json") {
+            out.push_back(entry.path());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// COM: capture endpoint discovery
+// ---------------------------------------------------------------------------
+
+class ComScope {
+public:
+    ComScope() : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ~ComScope() {
+        if (hr_ == S_OK || hr_ == S_FALSE) CoUninitialize();
+    }
+    ComScope(const ComScope&) = delete;
+    ComScope& operator=(const ComScope&) = delete;
+
+private:
+    HRESULT hr_;
+};
+
+struct Endpoint {
+    bool found = false;
+    std::wstring id;
+    std::wstring name;
+    std::wstring guid; // registry key name: {endpoint-guid}
+    std::vector<std::wstring> available;
+};
+
+std::wstring guidFromEndpointId(const std::wstring& id) {
+    const std::size_t pos = id.rfind(L'{');
+    return pos == std::wstring::npos ? std::wstring() : id.substr(pos);
+}
+
+bool readDeviceName(IMMDevice* device, std::wstring& name) {
+    IPropertyStore* store = nullptr;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &store))) return false;
+
+    PROPVARIANT pv{};
+    bool ok = false;
+    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+            name = pv.pwszVal;
+            ok = true;
+        }
+        CoTaskMemFree(pv.pwszVal);
+    }
+    store->Release();
+    return ok;
+}
+
+void describeDevice(IMMDevice* device, Endpoint& endpoint) {
+    std::wstring name;
+    if (readDeviceName(device, name)) endpoint.name = name;
+
+    LPWSTR id = nullptr;
+    if (SUCCEEDED(device->GetId(&id)) && id) {
+        endpoint.id = id;
+        endpoint.guid = guidFromEndpointId(id);
+        CoTaskMemFree(id);
+    }
+}
+
+Endpoint findEndpoint(const std::string& captureDevice) {
+    Endpoint result;
+    ComScope com;
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator)))) {
+        return result;
+    }
+
+    const std::wstring wanted = widen(captureDevice);
+
+    if (wanted.empty()) {
+        IMMDevice* device = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device))) {
+            describeDevice(device, result);
+            result.found = !result.guid.empty();
+            device->Release();
+        }
+        enumerator->Release();
+        return result;
+    }
+
+    IMMDeviceCollection* collection = nullptr;
+    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection))) {
+        UINT count = 0;
+        collection->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+            IMMDevice* device = nullptr;
+            if (FAILED(collection->Item(i, &device))) continue;
+
+            Endpoint candidate;
+            describeDevice(device, candidate);
+            if (!candidate.name.empty()) result.available.push_back(candidate.name);
+
+            if (!result.found && iequals(candidate.name, wanted)) {
+                result.found = true;
+                result.id = candidate.id;
+                result.name = candidate.name;
+                result.guid = candidate.guid;
+            }
+            device->Release();
+        }
+        collection->Release();
+    }
+    enumerator->Release();
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Registry values
+// ---------------------------------------------------------------------------
+
+struct RegValue {
+    bool present = false;
+    DWORD type = 0;
+    std::wstring stringValue;
+    DWORD dwordValue = 0;
+};
+
+std::wstring fxKey(const std::wstring& captureGuid) {
+    return std::wstring(kCaptureKeyBase) + captureGuid + L"\\FxProperties";
+}
+
+RegValue readValue(HKEY root, const std::wstring& subkey, const std::wstring& name) {
+    RegValue value;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return value;
+    }
+
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, name.c_str(), nullptr, &type, nullptr, &bytes) ==
+        ERROR_SUCCESS) {
+        std::vector<BYTE> data(bytes);
+        if (RegQueryValueExW(key, name.c_str(), nullptr, &type, data.data(), &bytes) ==
+            ERROR_SUCCESS) {
+            value.present = true;
+            value.type = type;
+            if (type == REG_SZ && bytes >= sizeof(wchar_t)) {
+                const auto* text = reinterpret_cast<const wchar_t*>(data.data());
+                std::size_t length = bytes / sizeof(wchar_t);
+                if (length && text[length - 1] == L'\0') --length;
+                value.stringValue.assign(text, length);
+            } else if (type == REG_DWORD && bytes == sizeof(DWORD)) {
+                value.dwordValue = *reinterpret_cast<const DWORD*>(data.data());
+            }
+        }
+    }
+    RegCloseKey(key);
+    return value;
+}
+
+bool deleteValue(HKEY root, const std::wstring& subkey, const std::wstring& name) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    const LONG error = RegDeleteValueW(key, name.c_str());
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS || error == ERROR_FILE_NOT_FOUND;
+}
+
+bool restoreValue(HKEY root, const std::wstring& subkey, const std::wstring& name,
+                  const RegValue& value) {
+    if (!value.present) return deleteValue(root, subkey, name);
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, subkey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                       KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    LONG error = ERROR_INVALID_DATA;
+    if (value.type == REG_SZ) {
+        const DWORD bytes = DWORD((value.stringValue.size() + 1) * sizeof(wchar_t));
+        error = RegSetValueExW(key, name.c_str(), 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(value.stringValue.c_str()),
+                               bytes);
+    } else if (value.type == REG_DWORD) {
+        error = RegSetValueExW(key, name.c_str(), 0, REG_DWORD,
+                               reinterpret_cast<const BYTE*>(&value.dwordValue),
+                               sizeof(DWORD));
+    }
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS;
+}
+
+bool writeString(HKEY root, const std::wstring& subkey, const std::wstring& name,
+                 const std::wstring& text) {
+    RegValue value;
+    value.present = true;
+    value.type = REG_SZ;
+    value.stringValue = text;
+    return restoreValue(root, subkey, name, value);
+}
+
+bool writeDword(HKEY root, const std::wstring& subkey, const std::wstring& name,
+                DWORD data) {
+    RegValue value;
+    value.present = true;
+    value.type = REG_DWORD;
+    value.dwordValue = data;
+    return restoreValue(root, subkey, name, value);
+}
+
+// ---------------------------------------------------------------------------
+// JSON persistence
+// ---------------------------------------------------------------------------
+
+nlohmann::json toJson(const RegValue& value) {
+    nlohmann::json j;
+    j["present"] = value.present;
+    if (value.present) {
+        j["type"] = value.type;
+        if (value.type == REG_SZ) j["string"] = narrow(value.stringValue);
+        else if (value.type == REG_DWORD) j["dword"] = value.dwordValue;
+    }
+    return j;
+}
+
+RegValue fromJson(const nlohmann::json& j) {
+    RegValue value;
+    value.present = j.value("present", false);
+    if (value.present) {
+        value.type = j.value("type", 0u);
+        if (value.type == REG_SZ) value.stringValue = widen(j.value("string", ""));
+        else if (value.type == REG_DWORD) value.dwordValue = j.value("dword", 0u);
+    }
+    return value;
+}
+
+bool readJson(const fs::path& file, nlohmann::json& out) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    try {
+        in >> out;
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool writeJson(const fs::path& file, const nlohmann::json& j) {
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+
+    const fs::path temporary = file.wstring() + L".tmp";
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out << j.dump(2);
+        if (!out.good()) return false;
+    }
+    fs::remove(file, ec);
+    fs::rename(temporary, file, ec);
+    return !ec;
+}
+
+// ---------------------------------------------------------------------------
+// COM registration and audio service
+// ---------------------------------------------------------------------------
+
+HRESULT callDllServer(const fs::path& dll, const char* exportName) {
+    HMODULE module = LoadLibraryW(dll.c_str());
+    if (!module) return HRESULT_FROM_WIN32(GetLastError());
+
+    using ServerFn = HRESULT(STDAPICALLTYPE*)();
+    auto fn = reinterpret_cast<ServerFn>(
+        reinterpret_cast<void*>(GetProcAddress(module, exportName)));
+    const HRESULT hr = fn ? fn() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    FreeLibrary(module);
+    return hr;
+}
+
+bool runHidden(const std::wstring& commandLine, DWORD& exitCode) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+
+    std::wstring mutableCommand = commandLine;
+    if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        return false;
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+void restartAudioService() {
+    DWORD exitCode = 0;
+    runHidden(L"net.exe stop Audiosrv /y", exitCode);
+    runHidden(L"net.exe start Audiosrv", exitCode);
+}
+
+// ---------------------------------------------------------------------------
+// CLI output
+// ---------------------------------------------------------------------------
+
+const wchar_t* statusText(Status status) {
+    switch (status) {
+    case Status::Installed: return L"INSTALLED";
+    case Status::NeedsRepair: return L"NEEDS REPAIR";
+    default: return L"NOT INSTALLED";
+    }
+}
+
+void printInfo(const Info& info) {
+    std::printf("Capture endpoint : %s\n",
+                info.endpointFound ? narrow(info.endpointName).c_str() : "<not found>");
+    if (!info.endpointFound) {
+        for (const auto& name : info.availableEndpoints) {
+            std::printf("  available      : %s\n", narrow(name).c_str());
+        }
+    }
+    if (info.endpointFound) {
+        std::printf("Endpoint id      : %s\n", narrow(info.endpointId).c_str());
+    }
+    std::printf("APO CLSID value  : %s\n",
+                info.registeredClsid.empty() ? "<not set>"
+                                             : narrow(info.registeredClsid).c_str());
+    std::printf("APO DLL          : %s [%s]\n",
+                info.dllPath.empty() ? "<not registered>" : narrow(info.dllPath).c_str(),
+                info.dllPresent ? "present" : "missing");
+    std::printf("Protected audio  : %s\n",
+                info.protectedAudioDisabled ? "disabled (sAPO mode)" : "enabled");
+    std::printf("Backup           : %s / %s\n",
+                info.hasBackup ? "endpoint saved" : "endpoint none",
+                info.hasAudioBackup ? "audio saved" : "audio none");
+    std::printf("Status           : %s\n", narrow(statusText(info.status)).c_str());
+}
+
+int usage() {
+    std::printf("usage:\n"
+                "  voicedeck --apo status [device]\n"
+                "  voicedeck --apo install [device] [--no-restart]\n"
+                "  voicedeck --apo repair [device] [--no-restart]\n"
+                "  voicedeck --apo uninstall [--no-restart]\n");
+    return 2;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+Info query(const std::string& captureDevice) {
+    Info info;
+    const Endpoint endpoint = findEndpoint(captureDevice);
+
+    info.endpointFound = endpoint.found;
+    info.endpointId = endpoint.id;
+    info.endpointName = endpoint.name;
+    info.availableEndpoints = endpoint.available;
+
+    if (endpoint.found) {
+        const RegValue mfx = readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue);
+        if (mfx.present && mfx.type == REG_SZ) info.registeredClsid = mfx.stringValue;
+
+        info.hasBackup = fs::exists(manifestPath(endpoint.guid));
+        info.status = (mfx.present && mfx.type == REG_SZ && iequals(mfx.stringValue, kOurClsid))
+                          ? Status::Installed
+                          : Status::NotInstalled;
+    }
+
+    const RegValue inproc =
+        readValue(HKEY_CLASSES_ROOT, std::wstring(kClsidKey) + L"\\InprocServer32", L"");
+    info.dllPath = inproc.stringValue;
+    info.dllPresent = !info.dllPath.empty() && fs::exists(info.dllPath);
+
+    info.protectedAudioDisabled =
+        readValue(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG).dwordValue == 1;
+    info.hasAudioBackup = fs::exists(audioBackupPath());
+
+    if (info.status != Status::Installed && (info.hasBackup || info.hasAudioBackup)) {
+        info.status = Status::NeedsRepair;
+    }
+    if (info.status == Status::Installed && !info.dllPresent) {
+        info.status = Status::NeedsRepair;
+    }
+    return info;
+}
+
+int install(const std::string& captureDevice, bool restartService,
+            std::string& message) {
+    if (!isElevated()) {
+        message = "administrator rights are required (run from an elevated console)";
+        return 5;
+    }
+
+    const Endpoint endpoint = findEndpoint(captureDevice);
+    if (!endpoint.found) {
+        message = "capture endpoint not found";
+        for (const auto& name : endpoint.available) message += "\n  available: " + narrow(name);
+        return 2;
+    }
+
+    const fs::path dll = exeDir() / L"VoicedeckAPO.dll";
+    if (!fs::exists(dll)) {
+        message = "VoicedeckAPO.dll not found next to voicedeck.exe";
+        return 3;
+    }
+
+    // Keep the original values: reinstall/repair must never overwrite the
+    // first backup with our own CLSID.
+    const fs::path manifestFile = manifestPath(endpoint.guid);
+    if (!fs::exists(manifestFile)) {
+        nlohmann::json manifest;
+        manifest["version"] = 1;
+        manifest["endpointId"] = narrow(endpoint.id);
+        manifest["endpointName"] = narrow(endpoint.name);
+        manifest["captureGuid"] = narrow(endpoint.guid);
+        manifest["mfxName"] = narrow(kMfxValue);
+        manifest["mfx"] =
+            toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue));
+        if (!writeJson(manifestFile, manifest)) {
+            message = "failed to write the registry backup";
+            return 4;
+        }
+    }
+
+    if (!fs::exists(audioBackupPath())) {
+        nlohmann::json backup;
+        backup["value"] = toJson(readValue(HKEY_LOCAL_MACHINE, kAudioKey,
+                                           kDisableProtectedAudioDG));
+        if (!writeJson(audioBackupPath(), backup)) {
+            message = "failed to write the protected-audio backup";
+            return 4;
+        }
+    }
+
+    const HRESULT com = callDllServer(dll, "DllRegisterServer");
+    if (FAILED(com)) {
+        message = "DllRegisterServer failed";
+        return 6;
+    }
+
+    if (!writeString(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue, kOurClsid)) {
+        message = "failed to write the MFX value";
+        return 6;
+    }
+    if (!writeDword(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG, 1)) {
+        message = "failed to disable protected audio";
+        return 6;
+    }
+
+    if (restartService) restartAudioService();
+
+    message = "sAPO registered for '" + narrow(endpoint.name) + "'";
+    return 0;
+}
+
+int uninstall(bool restartService, std::string& message) {
+    if (!isElevated()) {
+        message = "administrator rights are required (run from an elevated console)";
+        return 5;
+    }
+
+    const std::vector<fs::path> manifests = listManifests();
+    int restored = 0;
+    for (const fs::path& manifestFile : manifests) {
+        nlohmann::json manifest;
+        if (!readJson(manifestFile, manifest)) continue;
+
+        const std::wstring captureGuid = widen(manifest.value("captureGuid", ""));
+        if (captureGuid.empty()) continue;
+
+        const RegValue original = fromJson(manifest.at("mfx"));
+        if (restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid), kMfxValue, original)) {
+            ++restored;
+            std::error_code ec;
+            fs::remove(manifestFile, ec);
+        }
+    }
+
+    if (listManifests().empty() && fs::exists(audioBackupPath())) {
+        nlohmann::json backup;
+        if (readJson(audioBackupPath(), backup)) {
+            restoreValue(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG,
+                         fromJson(backup.at("value")));
+            std::error_code ec;
+            fs::remove(audioBackupPath(), ec);
+        }
+    }
+
+    const LONG comError = RegDeleteTreeW(HKEY_CLASSES_ROOT, kClsidKey);
+    const bool comRemoved = comError == ERROR_SUCCESS || comError == ERROR_FILE_NOT_FOUND;
+
+    if (restartService) restartAudioService();
+
+    if (!restored && !comRemoved) {
+        message = "nothing to uninstall";
+        return 1;
+    }
+    message = "sAPO removed (" + std::to_string(restored) + " endpoint backup(s) restored)";
+    return 0;
+}
+
+int runCliCommand(int argc, char** argv) {
+    if (argc < 1) return usage();
+
+    const std::string command = argv[0];
+    bool restart = true;
+    std::string device;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--no-restart") {
+            restart = false;
+        } else if (device.empty()) {
+            device = argument;
+        } else {
+            return usage();
+        }
+    }
+
+    if (device.empty()) {
+        Settings settings;
+        settings.load(Settings::appDataDir() / "settings.json");
+        device = settings.captureDevice;
+    }
+
+    if (command == "status") {
+        printInfo(query(device));
+        return 0;
+    }
+
+    std::string message;
+    int code = 0;
+    if (command == "install" || command == "repair") {
+        code = install(device, restart, message);
+    } else if (command == "uninstall") {
+        code = uninstall(restart, message);
+    } else {
+        return usage();
+    }
+
+    std::printf("%s\n", message.c_str());
+    return code;
+}
+
+} // namespace vd::apo

@@ -55,6 +55,7 @@ add_executable(voicedeck WIN32
     src/core/platform/HotkeyManager.cpp
     src/core/platform/Console.cpp
     src/core/platform/AutoStart.cpp
+    src/core/platform/ApoInstaller.cpp
     src/core/platform/Elevation.cpp
     src/core/platform/ThreadAffinity.cpp
     third_party/miniaudio/miniaudio.c
@@ -123,6 +124,13 @@ if(MSVC)
                                 third_party/daisysp/Control/phasor.cpp
                                 PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
+
+# ---- shared-memory IPC smoke test ---------------------------------------
+# Validates the SPSC ring over a section mapped twice at different addresses.
+add_executable(ipc_smoke tools/ipc-smoke/ipc_smoke.cpp)
+target_include_directories(ipc_smoke PRIVATE src)
+target_compile_definitions(ipc_smoke PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 # ---- optional sAPO DLL (Direct Mic Injection) --------------------------
 # Requires the WDK headers and audiobaseprocessingobject.lib. Off by default

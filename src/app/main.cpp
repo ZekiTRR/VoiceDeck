@@ -2,6 +2,7 @@
 // pass --cli for the headless console mode.
 
 #include "app/App.hpp"
+#include "core/platform/ApoInstaller.hpp"
 #include "core/platform/Console.hpp"
 #include "core/util/Log.hpp"
 #include "ui/UiApp.hpp"
@@ -890,6 +891,9 @@ int runCli(App& app) {
 
 int main(int argc, char** argv) {
     const bool cliMode = (argc > 1 && std::strcmp(argv[1], "--cli") == 0);
+    // --apo is a one-shot maintenance command: it runs before the app/engine
+    // is created and never starts the UI or the audio devices.
+    const bool apoMode = (argc > 2 && std::strcmp(argv[1], "--apo") == 0);
 
     // Read this one preference before any logging. The executable uses the
     // Windows GUI subsystem, so no console is created at process startup; CLI
@@ -897,8 +901,10 @@ int main(int argc, char** argv) {
     vd::Settings bootSettings;
     bootSettings.load(vd::Settings::appDataDir() / "settings.json");
     const bool hideConsole = bootSettings.hideConsole;
-    if (cliMode || !hideConsole) vd::console::ensureConsole();
+    if (cliMode || apoMode || !hideConsole) vd::console::ensureConsole();
     else vd::console::hide();
+
+    if (apoMode) return vd::apo::runCliCommand(argc - 2, argv + 2);
 
     vd::log::info("VoiceDeck 2.0.0 - Soundpad + Voicemod (DSP + AI), C++20");
 
