@@ -1,5 +1,6 @@
 #include "core/platform/ApoInstaller.hpp"
 
+#include "core/platform/ApoSelfTest.hpp"
 #include "core/platform/Elevation.hpp"
 #include "core/settings/Settings.hpp"
 #include "ipc/SharedRing.hpp"
@@ -643,6 +644,7 @@ int usage() {
     std::printf("usage:\n"
                 "  voicedeck --apo status [device]\n"
                 "  voicedeck --apo stats\n"
+                "  voicedeck --apo selftest [device]\n"
                 "  voicedeck --apo install [device] [--dll path] [--all] [--no-restart]\n"
                 "  voicedeck --apo repair [device] [--no-restart]\n"
                 "  voicedeck --apo uninstall [--no-restart]\n");
@@ -849,8 +851,28 @@ int install(const std::string& captureDevice, const std::string& dllPath,
 
     if (restartService) restartAudioService();
 
+    // Self-test: capture for a couple of seconds and require both a working
+    // capture stream and real APO processing. Anything less rolls the whole
+    // install back, so the microphone can never be left broken or silent.
+    const std::string probeName = targets.empty() ? captureDevice : narrow(targets.front().name);
+    const CaptureCheck check = checkCaptureWithApo(probeName, 2);
+    bool healthy = check.captureOpened && check.apoProcessedAudio;
+    if (!healthy) {
+        std::string rollback;
+        uninstall(false, rollback);
+        if (restartService) restartAudioService();
+        message = "sAPO self-test failed: " + check.detail +
+                  "\ncapture opened: " + (check.captureOpened ? "yes" : "no") +
+                  ", APO frames: " + std::to_string(check.apoFrames) +
+                  "\nthe previous registry values were restored, audio is unchanged";
+        return 7;
+    }
+
     const std::string summary = "sAPO registered for " + std::to_string(targets.size()) +
-                                " capture endpoint(s): " + installed;
+                                " capture endpoint(s): " + installed +
+                                "\nself-test: " + std::to_string(check.frames) +
+                                " captured frames, " +
+                                std::to_string(check.apoFrames) + " processed by the APO";
     message = message.empty() ? summary : message + "\n" + summary;
     if (targets.size() > 1) {
         message += "\nmicrophone switching now works without another install";
@@ -973,6 +995,18 @@ int runCliCommand(int argc, char** argv) {
         return 0;
     }
     if (command == "stats") return printStats();
+    if (command == "selftest") {
+        const CaptureCheck check = checkCaptureWithApo(device, 3);
+        std::printf("capture opened   : %s\n", check.captureOpened ? "yes" : "no");
+        std::printf("captured frames  : %u\n", check.frames);
+        std::printf("APO frames       : %u\n", check.apoFrames);
+        std::printf("result           : %s\n",
+                    (check.captureOpened && check.apoProcessedAudio)
+                        ? "OK (APO processes capture audio)"
+                        : "FAILED - use the virtual cable or uninstall the APO");
+        if (!check.detail.empty()) std::printf("detail           : %s\n", check.detail.c_str());
+        return (check.captureOpened && check.apoProcessedAudio) ? 0 : 1;
+    }
 
     std::string message;
     int code = 0;

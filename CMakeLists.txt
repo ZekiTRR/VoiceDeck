@@ -58,6 +58,7 @@ add_executable(voicedeck WIN32
     src/core/platform/Console.cpp
     src/core/platform/AutoStart.cpp
     src/core/platform/ApoInstaller.cpp
+    src/core/platform/ApoSelfTest.cpp
     src/core/platform/Elevation.cpp
     src/core/platform/ThreadAffinity.cpp
     third_party/miniaudio/miniaudio.c
