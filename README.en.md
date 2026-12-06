@@ -98,6 +98,17 @@ active, protected DRM audio (for example 4K Netflix in Edge) is unavailable
 because `DisableProtectedAudioDG` is required. Details and the test checklist are
 in [docs/apo/PLAN.md](docs/apo/PLAN.md).
 
+Troubleshooting:
+
+```powershell
+.\voicedeck.exe --apo status "Microphone (USB Audio Device)"
+.\apo_tone.exe 10 440   # injects a tone; the mic must be open in Discord/OBS
+```
+
+If `status` reports NOT INSTALLED, the APO is not installed. If it is installed
+but the tone is inaudible, make sure Discord/OBS captures that exact microphone
+endpoint.
+
 ## Building
 
 Requires Windows 10/11 x64, MSVC (C++20), CMake 3.20+. WebView2 Runtime ships with Windows 10/11. All dependencies (miniaudio, nlohmann/json, Signalsmith, DaisySP, iir1, ONNX Runtime, WebView2 SDK) are vendored in `third_party\`.

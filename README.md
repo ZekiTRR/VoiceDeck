@@ -98,6 +98,17 @@ data\
 что требуется `DisableProtectedAudioDG`. Подробности и чек-лист тестирования —
 в [docs/apo/PLAN.md](docs/apo/PLAN.md).
 
+Диагностика:
+
+```powershell
+.\voicedeck.exe --apo status "Микрофон (USB Microphone)"
+.\apo_tone.exe 10 440   # тон в живой сеанс: микрофон должен быть открыт в Discord/OBS
+```
+
+Если `status` показывает NOT INSTALLED — APO не установлен. Если установлен,
+но тона не слышно, проверьте, что Discord/OBS слушает именно этот микрофон
+(а не другой эндпоинт).
+
 ## Сборка
 
 Требуются: Windows 10/11 x64, MSVC (C++20), CMake 3.20+. WebView2 Runtime встроен в Windows 10/11. Зависимости (miniaudio, nlohmann/json, Signalsmith, DaisySP, iir1, ONNX Runtime, WebView2 SDK) включены в `third_party\`.
