@@ -11,6 +11,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
@@ -43,6 +44,13 @@ constexpr wchar_t kDisableSysFxValue[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e
 // capture endpoint. EFX is not available for capture; SFX multiplies
 // instances per client stream.
 constexpr wchar_t kMfxValue[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
+
+// PKEY_MFX_ProcessingModes_Supported_For_Streaming. Without it the engine
+// treats the MFX as discovery-only and never instantiates it for streaming.
+constexpr wchar_t kMfxProcessingModesValue[] =
+    L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
+constexpr wchar_t kModeDefault[] = L"{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+constexpr wchar_t kModeCommunications[] = L"{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
 
 constexpr wchar_t kOurClsid[] = L"{28A46BDF-3981-4E38-A381-D525866304B0}";
 constexpr wchar_t kClsidKey[] = L"CLSID\\{28A46BDF-3981-4E38-A381-D525866304B0}";
@@ -225,6 +233,7 @@ struct RegValue {
     DWORD type = 0;
     std::wstring stringValue;
     DWORD dwordValue = 0;
+    std::vector<BYTE> raw; // full payload for types we do not decode (REG_MULTI_SZ)
 };
 
 std::wstring fxKey(const std::wstring& captureGuid) {
@@ -251,6 +260,7 @@ RegValue readValue(HKEY root, const std::wstring& subkey, const std::wstring& na
             ERROR_SUCCESS) {
             value.present = true;
             value.type = type;
+            value.raw = data;
             if (type == REG_SZ && bytes >= sizeof(wchar_t)) {
                 const auto* text = reinterpret_cast<const wchar_t*>(data.data());
                 std::size_t length = bytes / sizeof(wchar_t);
@@ -295,6 +305,9 @@ bool restoreValue(HKEY root, const std::wstring& subkey, const std::wstring& nam
         error = RegSetValueExW(key, name.c_str(), 0, REG_DWORD,
                                reinterpret_cast<const BYTE*>(&value.dwordValue),
                                sizeof(DWORD));
+    } else if (!value.raw.empty()) {
+        error = RegSetValueExW(key, name.c_str(), 0, value.type, value.raw.data(),
+                               DWORD(value.raw.size()));
     }
     RegCloseKey(key);
     return error == ERROR_SUCCESS;
@@ -318,9 +331,55 @@ bool writeDword(HKEY root, const std::wstring& subkey, const std::wstring& name,
     return restoreValue(root, subkey, name, value);
 }
 
+bool writeMultiString(HKEY root, const std::wstring& subkey, const std::wstring& name,
+                      const std::vector<std::wstring>& strings) {
+    std::vector<wchar_t> payload;
+    for (const std::wstring& text : strings) {
+        payload.insert(payload.end(), text.begin(), text.end());
+        payload.push_back(L'\0');
+    }
+    payload.push_back(L'\0');
+
+    RegValue value;
+    value.present = true;
+    value.type = REG_MULTI_SZ;
+    value.raw.resize(payload.size() * sizeof(wchar_t));
+    std::memcpy(value.raw.data(), payload.data(), value.raw.size());
+    return restoreValue(root, subkey, name, value);
+}
+
 // ---------------------------------------------------------------------------
 // JSON persistence
 // ---------------------------------------------------------------------------
+
+std::string hexEncode(const std::vector<BYTE>& data) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out(data.size() * 2, '0');
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        out[i * 2] = digits[data[i] >> 4];
+        out[i * 2 + 1] = digits[data[i] & 0x0F];
+    }
+    return out;
+}
+
+std::vector<BYTE> hexDecode(const std::string& text) {
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<BYTE> out;
+    if (text.size() & 1) return out;
+    out.reserve(text.size() / 2);
+    for (std::size_t i = 0; i + 1 < text.size(); i += 2) {
+        const int high = nibble(text[i]);
+        const int low = nibble(text[i + 1]);
+        if (high < 0 || low < 0) return {};
+        out.push_back(BYTE(high << 4 | low));
+    }
+    return out;
+}
 
 nlohmann::json toJson(const RegValue& value) {
     nlohmann::json j;
@@ -329,6 +388,7 @@ nlohmann::json toJson(const RegValue& value) {
         j["type"] = value.type;
         if (value.type == REG_SZ) j["string"] = narrow(value.stringValue);
         else if (value.type == REG_DWORD) j["dword"] = value.dwordValue;
+        else j["raw"] = hexEncode(value.raw);
     }
     return j;
 }
@@ -340,6 +400,7 @@ RegValue fromJson(const nlohmann::json& j) {
         value.type = j.value("type", 0u);
         if (value.type == REG_SZ) value.stringValue = widen(j.value("string", ""));
         else if (value.type == REG_DWORD) value.dwordValue = j.value("dword", 0u);
+        if (j.contains("raw")) value.raw = hexDecode(j.value("raw", ""));
     }
     return value;
 }
@@ -445,6 +506,8 @@ void printInfo(const Info& info) {
                 info.protectedAudioDisabled ? "disabled (sAPO mode)" : "enabled");
     std::printf("Enhancements     : %s\n",
                 info.enhancementsEnabled ? "enabled" : "disabled (Disable_SysFx=1)");
+    std::printf("MFX modes        : %s\n",
+                info.processingModesConfigured ? "configured" : "not configured");
     std::printf("Backup           : %s / %s\n",
                 info.hasBackup ? "endpoint saved" : "endpoint none",
                 info.hasAudioBackup ? "audio saved" : "audio none");
@@ -475,14 +538,13 @@ Info query(const std::string& captureDevice) {
     info.endpointName = endpoint.name;
     info.availableEndpoints = endpoint.available;
 
+    bool mfxRegistered = false;
     if (endpoint.found) {
         const RegValue mfx = readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue);
         if (mfx.present && mfx.type == REG_SZ) info.registeredClsid = mfx.stringValue;
-
+        mfxRegistered =
+            mfx.present && mfx.type == REG_SZ && iequals(mfx.stringValue, kOurClsid);
         info.hasBackup = fs::exists(manifestPath(endpoint.guid));
-        info.status = (mfx.present && mfx.type == REG_SZ && iequals(mfx.stringValue, kOurClsid))
-                          ? Status::Installed
-                          : Status::NotInstalled;
     }
 
     const RegValue inproc =
@@ -499,13 +561,23 @@ Info query(const std::string& captureDevice) {
                                          kDisableSysFxValue);
         info.enhancementsEnabled = !(sysFx.present && sysFx.type == REG_DWORD &&
                                      sysFx.dwordValue == 1);
+        const RegValue modes =
+            readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxProcessingModesValue);
+        info.processingModesConfigured = modes.present && modes.type == REG_MULTI_SZ;
     }
 
-    if (info.status != Status::Installed && (info.hasBackup || info.hasAudioBackup)) {
+    // Fully usable only when the APO is registered, the DLL exists, the MFX
+    // processing modes are published, enhancements are on and audiodg is
+    // allowed to load unsigned APOs.
+    if (mfxRegistered && info.dllPresent) {
+        info.status = (info.processingModesConfigured && info.enhancementsEnabled &&
+                       info.protectedAudioDisabled)
+                          ? Status::Installed
+                          : Status::NeedsRepair;
+    } else if (mfxRegistered || info.hasBackup || info.hasAudioBackup) {
         info.status = Status::NeedsRepair;
-    }
-    if (info.status == Status::Installed && !info.dllPresent) {
-        info.status = Status::NeedsRepair;
+    } else {
+        info.status = Status::NotInstalled;
     }
     return info;
 }
@@ -533,9 +605,26 @@ int install(const std::string& captureDevice, bool restartService,
     // Keep the original values: reinstall/repair must never overwrite the
     // first backup with our own CLSID.
     const fs::path manifestFile = manifestPath(endpoint.guid);
-    if (!fs::exists(manifestFile)) {
-        nlohmann::json manifest;
-        manifest["version"] = 1;
+    nlohmann::json manifest;
+    bool writeManifest = false;
+    if (fs::exists(manifestFile)) {
+        if (!readJson(manifestFile, manifest)) {
+            message = "existing sAPO backup is unreadable - uninstall or restore it manually";
+            return 4;
+        }
+        if (manifest.value("version", 1) < 2) {
+            // v1 never touched processing modes, so the current value is still
+            // the original one.
+            if (!manifest.contains("mfxModes")) {
+                manifest["mfxModes"] =
+                    toJson(readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid),
+                                     kMfxProcessingModesValue));
+            }
+            manifest["version"] = 2;
+            writeManifest = true;
+        }
+    } else {
+        manifest["version"] = 2;
         manifest["endpointId"] = narrow(endpoint.id);
         manifest["endpointName"] = narrow(endpoint.name);
         manifest["captureGuid"] = narrow(endpoint.guid);
@@ -545,10 +634,13 @@ int install(const std::string& captureDevice, bool restartService,
         manifest["disableSysFx"] = toJson(
             readValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(endpoint.guid),
                       kDisableSysFxValue));
-        if (!writeJson(manifestFile, manifest)) {
-            message = "failed to write the registry backup";
-            return 4;
-        }
+        manifest["mfxModes"] = toJson(
+            readValue(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxProcessingModesValue));
+        writeManifest = true;
+    }
+    if (writeManifest && !writeJson(manifestFile, manifest)) {
+        message = "failed to write the registry backup";
+        return 4;
     }
 
     if (!fs::exists(audioBackupPath())) {
@@ -569,6 +661,12 @@ int install(const std::string& captureDevice, bool restartService,
 
     if (!writeString(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid), kMfxValue, kOurClsid)) {
         message = "failed to write the MFX value";
+        return 6;
+    }
+    if (!writeMultiString(HKEY_LOCAL_MACHINE, fxKey(endpoint.guid),
+                          kMfxProcessingModesValue,
+                          {kModeDefault, kModeCommunications})) {
+        message = "failed to write the MFX processing modes";
         return 6;
     }
     if (!writeDword(HKEY_LOCAL_MACHINE, kAudioKey, kDisableProtectedAudioDG, 1)) {
@@ -616,6 +714,10 @@ int uninstall(bool restartService, std::string& message) {
             if (manifest.contains("disableSysFx")) {
                 restoreValue(HKEY_LOCAL_MACHINE, endpointPropertiesKey(captureGuid),
                              kDisableSysFxValue, fromJson(manifest.at("disableSysFx")));
+            }
+            if (manifest.contains("mfxModes")) {
+                restoreValue(HKEY_LOCAL_MACHINE, fxKey(captureGuid),
+                             kMfxProcessingModesValue, fromJson(manifest.at("mfxModes")));
             }
             ++restored;
             std::error_code ec;

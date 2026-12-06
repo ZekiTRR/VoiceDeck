@@ -1430,10 +1430,12 @@ function renderSettings(){
   const apo=S.apo||{};
   $("apoInstallBtn").disabled=!!apo.busy;
   $("apoRemoveBtn").disabled=!!apo.busy;
-  $("apoInstallBtn").style.display=apo.installed?"none":"";
-  $("apoRemoveBtn").style.display=apo.installed?"":"none";
+  $("apoInstallBtn").style.display=(!apo.installed||apo.needsRepair)?"":"none";
+  $("apoRemoveBtn").style.display=(apo.installed||apo.needsRepair)?"":"none";
   if(apo.busy){
     $("outputNote").textContent="Установка/удаление sAPO… Подтвердите запрос UAC.";
+  }else if(apo.needsRepair){
+    $("outputNote").textContent="sAPO установлен частично: нажмите «Установить» для починки (MFX processing modes / enhancements / protected audio).";
   }else if(S.outputMode==="apo"){
     $("outputNote").textContent=S.apoAttached
       ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки."
