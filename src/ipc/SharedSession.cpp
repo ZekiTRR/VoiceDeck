@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 namespace vd::ipc {
@@ -23,9 +24,29 @@ constexpr wchar_t kSessionDacl[] =
     L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;0x100007;;;IU)";
 
 // One injection session per audiodg process. The claim is intentionally never
-// released: the owning thread lives for the audio graph lifetime and a second
-// APO instance must become a transparent guest instead of fighting for rings.
-std::atomic<bool> g_sessionClaimed{false};
+// released: APO instances are created and destroyed with device graphs, but the
+// process-wide ownership must survive them, otherwise a re-created instance
+// could never re-attach to the still-mapped section.
+std::mutex g_ownerLock;
+HANDLE g_ownerMutex = nullptr;
+int g_ownerState = 0; // 0 = unclaimed, 1 = owned, 2 = another owner exists
+
+bool claimOwner(const wchar_t* name, SECURITY_ATTRIBUTES* sa) {
+    std::lock_guard<std::mutex> lock(g_ownerLock);
+    if (g_ownerState == 0) {
+        g_ownerMutex = CreateMutexW(sa, FALSE, name);
+        if (g_ownerMutex) {
+            const DWORD ownership = WaitForSingleObject(g_ownerMutex, 0);
+            g_ownerState =
+                (ownership == WAIT_OBJECT_0 || ownership == WAIT_ABANDONED) ? 1 : 2;
+            if (g_ownerState == 2) {
+                CloseHandle(g_ownerMutex);
+                g_ownerMutex = nullptr;
+            }
+        }
+    }
+    return g_ownerState == 1;
+}
 
 std::size_t align64(std::size_t value) {
     return (value + 63) & ~std::size_t(63);
@@ -133,23 +154,10 @@ bool SharedSession::create(const SessionConfig& config, const SessionNames& name
         return false;
     }
 
-    if (g_sessionClaimed.exchange(true, std::memory_order_acq_rel)) {
-        error = L"another sAPO instance already owns the injection session";
-        return false;
-    }
-
     Security security;
     SECURITY_ATTRIBUTES* sa = security.get();
 
-    ownerMutex_ = CreateMutexW(sa, FALSE, names.owner);
-    if (!ownerMutex_) {
-        g_sessionClaimed.store(false, std::memory_order_release);
-        error = L"CreateMutex failed";
-        return false;
-    }
-    const DWORD ownership = WaitForSingleObject(ownerMutex_, 0);
-    if (ownership != WAIT_OBJECT_0 && ownership != WAIT_ABANDONED) {
-        // Keep g_sessionClaimed: another instance is the real owner.
+    if (!claimOwner(names.owner, sa)) {
         error = L"another sAPO instance already owns the injection session";
         return false;
     }
@@ -175,7 +183,8 @@ bool SharedSession::create(const SessionConfig& config, const SessionNames& name
         return false;
     }
     control_ = static_cast<ControlBlock*>(view_);
-    mappingSize_ = layout.total;
+    mappingSize_ = viewSize(view_);
+    if (!mappingSize_) mappingSize_ = layout.total;
 
     FormatDesc format;
     format.sampleRate = config.sampleRate;
@@ -281,8 +290,8 @@ void SharedSession::close() {
         CloseHandle(mapping_);
         mapping_ = nullptr;
     }
-    // ownerMutex_ is deliberately kept: mutex ownership is thread-bound and
-    // releasing it from another thread is not allowed.
+    // The process-wide owner mutex is deliberately kept: mutex ownership is
+    // thread-bound and releasing it from another thread is not allowed.
     mappingSize_ = 0;
 }
 

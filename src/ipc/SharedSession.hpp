@@ -71,7 +71,6 @@ private:
 
     HANDLE mapping_ = nullptr;
     HANDLE event_ = nullptr;
-    HANDLE ownerMutex_ = nullptr; // intentionally kept for the process lifetime
     void* view_ = nullptr;
     ControlBlock* control_ = nullptr;
     std::size_t mappingSize_ = 0;

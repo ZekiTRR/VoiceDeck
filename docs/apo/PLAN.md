@@ -197,6 +197,8 @@ struct alignas(64) ControlBlock {
 | Регистратор MFX + backup/restore + `DisableProtectedAudioDG` | `src/core/platform/ApoInstaller.*` | `status` проверен, `install` требует admin |
 | CLI `--apo status/install/repair/uninstall` | `src/app/main.cpp` | собрано |
 | Ручная инъекция тона | `tools/apo-tone/` | собрано |
+| APO worker в движке (`startApo`/`stopApo`, тот же `renderBlock`) | `src/core/engine/AudioEngine.*` | собрано |
+| Переключение режима: `Settings`, CLI `mode`, UI-селектор | `settings`, `App`, `web/` | собрано |
 
 APO реализует весь RT-контракт: `APOProcess` не аллоцирует, не лочит, не читает
 реестр и не бросает исключений; `SetEvent` вызывается только при
@@ -218,12 +220,11 @@ APO реализует весь RT-контракт: `APOProcess` не алло�
 
 ### Остаток работ
 
-- `RenderCore` / `IAudioTransport` / `CableTransport` / `ApoTransport` в
-  `AudioEngine` (шов выделен, DSP не переписывается).
-- Настройка `outputMode` в `Settings` + переключатель в WebView2 UI.
-- ApoTransport: саундборд и Voice Changer в кольца, priming/delay controller,
-  self-monitor.
-- Repair после обновлений драйвера по Device Instance Path, UI-статусы,
-  UAC-поток установки из интерфейса.
-- Подпись APO и предупреждение о DRM-звуке в UI.
+- UAC-поток установки/удаления APO из интерфейса (сейчас `--apo install` из
+  консоли администратора).
+- Repair после обновлений драйвера по Device Instance Path и UI-статусы
+  регистрации.
+- Подпись APO (WHQL для PPL) и финальное предупреждение о DRM-звуке.
+- Реальный прогон в `audiodg.exe` + Discord/OBS, тюнинг priming и задержек,
+  проверка числа инстансов APO на целевом эндпоинте.
 

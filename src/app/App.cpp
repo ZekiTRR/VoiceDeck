@@ -1021,6 +1021,10 @@ std::string App::setOutputMode(const std::string& mode) {
         log::info("output mode: virtual audio cable");
     }
 
+    // stopDevices() also stops the monitor: restore the user's desired state.
+    if (voiceMonitorOn_ && !setMonitor(true)) voiceMonitorOn_ = false;
+    if (settings.soundboardMonitor) setSoundboardMonitor(true);
+
     settings.outputMode = normalized;
     settings.save(settingsFile);
     return "";

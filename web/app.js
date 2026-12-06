@@ -1421,8 +1421,9 @@ function renderSettings(){
     : "При включении «от имени админа» приложение перезапустится с запросом UAC. Настройка действует при каждом запуске.";
   $("routeNote").textContent=d.running?`${d.capture[d.curCapture]?.name||"?"} → ${d.playback[d.curPlayback]?.name||"?"}`:"не запущено";
   if(S.outputMode!==undefined&&document.activeElement!==$("outputMode"))$("outputMode").value=S.outputMode;
+  $("playSelect").disabled=S.outputMode==="apo";
   $("outputNote").textContent=S.outputMode==="apo"
-    ? (S.apoRunning?"sAPO активен: голос и звуки идут в микрофон.":"Ожидание sAPO: установите APO и включите микрофон.")
+    ? (S.apoRunning?"sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен.":"Ожидание sAPO: установите APO и включите микрофон.")
     : "Звук идёт в виртуальный кабель; выберите его вход в Discord/OBS.";
 }
 
