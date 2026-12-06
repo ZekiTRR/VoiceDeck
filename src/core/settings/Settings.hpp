@@ -12,6 +12,9 @@ struct Settings {
     std::string captureDevice;  // exact device name, "" = auto
     std::string playbackDevice; // exact device name, "" = auto (CABLE Input preferred)
     std::string monitorDevice; // exact device name, "" = monitor off
+    // Output routing: "cable" = virtual audio cable, "apo" = direct mic
+    // injection through the VoiceDeck sAPO.
+    std::string outputMode = "cable";
     bool bypass = true;
     bool ducking = false;
     // VAD-gated preset ambiences and soundboard -> current voice/RVC routing.

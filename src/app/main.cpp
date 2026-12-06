@@ -86,6 +86,7 @@ void printHelp() {
     vd::log::info("  devices                      list capture/playback devices");
     vd::log::info("  select <cN> <pN>             route mic -> chosen output, e.g. select c0 p1");
     vd::log::info("  monitor on [pN] | off       hear the final mix on headphones");
+    vd::log::info("  mode cable|apo              output: virtual cable or direct mic sAPO");
     vd::log::info("  add <file> [name]            load a wav/mp3/flac clip into the library");
     vd::log::info("  sounds                       list clips | remove <id> (deletes file too)");
     vd::log::info("  refresh                      pick up new files in data\\sounds (no restart)");
@@ -609,6 +610,17 @@ bool handleCommand(App& app, const std::string& raw, bool& quit) {
         const bool on = (t.size() >= 2) ? (toLower(t[1]) == "on") : !app.engine.dspOn();
         app.setDsp(on);
         vd::log::info("voice DSP: %s", on ? "ON" : "OFF");
+        return true;
+    }
+
+    if (c == "mode") {
+        if (t.size() < 2) {
+            vd::log::info("output mode: %s", app.settings.outputMode.c_str());
+            return true;
+        }
+        const std::string err = app.setOutputMode(toLower(t[1]));
+        if (!err.empty()) vd::log::error("mode: %s", err.c_str());
+        else vd::log::info("output mode: %s", app.settings.outputMode.c_str());
         return true;
     }
 

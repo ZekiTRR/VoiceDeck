@@ -829,6 +829,13 @@ void UiApp::handleMessage(const std::string& jsonText) {
         pushState();
         return;
     }
+    if (cmd == "setOutputMode") {
+        const std::string err =
+            app_.setOutputMode(j.value("mode", std::string("cable")));
+        if (!err.empty()) log::error("output mode: %s", err.c_str());
+        pushState();
+        return;
+    }
 
     if (cmd == "winDrag") {
         ReleaseCapture();

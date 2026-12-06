@@ -138,6 +138,9 @@ struct App {
 
     // --- routing ---------------------------------------------------------------
     void selectDevices(size_t captureIdx, size_t playbackIdx);
+    // Switches between the virtual cable and the direct microphone sAPO.
+    // Returns "" on success (the mode is persisted), else an error message.
+    std::string setOutputMode(const std::string& mode);
     bool setMonitor(bool on, size_t playbackIdx = SIZE_MAX); // SIZE_MAX = default
     bool setMonitorOutput(std::size_t playbackIdx);
 

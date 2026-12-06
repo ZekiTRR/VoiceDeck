@@ -179,7 +179,10 @@ void App::init() {
             }
         }
     }
-    if (capIdx != SIZE_MAX && playIdx != SIZE_MAX) {
+    if (settings.outputMode == "apo") {
+        if (!engine.startApo(err))
+            log::warn("failed to start sAPO mode: %s", err.c_str());
+    } else if (capIdx != SIZE_MAX && playIdx != SIZE_MAX) {
         if (engine.start(capIdx, playIdx, err)) {
             settings.captureDevice = engine.currentCaptureName();
             settings.playbackDevice = engine.currentPlaybackName();
@@ -988,7 +991,52 @@ void App::reconcileMonitor() {
     }
 }
 
+std::string App::setOutputMode(const std::string& mode) {
+    const std::string normalized = (mode == "apo" || mode == "direct") ? "apo" : "cable";
+    if (normalized == settings.outputMode &&
+        (normalized == "apo") == engine.apoRunning()) {
+        return "";
+    }
+
+    if (normalized == "apo") {
+        std::string err;
+        if (!engine.startApo(err)) return err.empty() ? "failed to start sAPO" : err;
+        log::info("output mode: direct microphone (sAPO)");
+    } else {
+        engine.stopApo();
+        const auto& caps = engine.captureDevices();
+        const auto& plays = engine.playbackDevices();
+        std::size_t capIdx = settings.captureDevice.empty()
+                                 ? SIZE_MAX
+                                 : findByName(caps, settings.captureDevice);
+        std::size_t playIdx = settings.playbackDevice.empty()
+                                  ? SIZE_MAX
+                                  : findByName(plays, settings.playbackDevice);
+        if (capIdx == SIZE_MAX && !caps.empty()) capIdx = defaultDevice(caps);
+        if (playIdx == SIZE_MAX && !plays.empty()) playIdx = defaultDevice(plays);
+        if (capIdx == SIZE_MAX || playIdx == SIZE_MAX)
+            return "no capture/playback device";
+        std::string err;
+        if (!engine.start(capIdx, playIdx, err)) return err;
+        log::info("output mode: virtual audio cable");
+    }
+
+    settings.outputMode = normalized;
+    settings.save(settingsFile);
+    return "";
+}
+
 void App::selectDevices(std::size_t captureIdx, std::size_t playbackIdx) {
+    if (settings.outputMode == "apo") {
+        // The injection endpoint is fixed at install time: remember the
+        // selection but never start the cable devices in sAPO mode.
+        const auto& caps = engine.captureDevices();
+        if (captureIdx < caps.size()) settings.captureDevice = caps[captureIdx].name;
+        settings.save(settingsFile);
+        log::info("device selection saved (sAPO uses the installed endpoint)");
+        return;
+    }
+
     std::string err;
     if (engine.start(captureIdx, playbackIdx, err)) {
         settings.captureDevice = engine.captureDevices()[captureIdx].name;
@@ -1724,6 +1772,8 @@ nlohmann::json App::statusJson() const {
     j["vadSleeping"] = engine.vadSleeping();
     j["vadThresholdDb"] = double(engine.vadThresholdDb());
     j["latencyMode"] = engine.latencyMode();
+    j["outputMode"] = settings.outputMode;
+    j["apoRunning"] = engine.apoRunning();
     j["capturePeriod"] = engine.actualCapturePeriodFrames();
     j["playbackPeriod"] = engine.actualPlaybackPeriodFrames();
     j["captureRate"] = engine.actualCaptureSampleRate();

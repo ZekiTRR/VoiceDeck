@@ -558,6 +558,16 @@ int install(const std::string& captureDevice, bool restartService,
     if (restartService) restartAudioService();
 
     message = "sAPO registered for '" + narrow(endpoint.name) + "'";
+    const RegValue composite = readValue(
+        HKEY_LOCAL_MACHINE,
+        fxKey(endpoint.guid),
+        L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14");
+    if (composite.present) {
+        message += "\nwarning: the driver already defines a composite MFX chain "
+                   "(PKEY_CompositeFX_ModeEffectClsid); verify that the APO is "
+                   "actually in the chain";
+    }
+    message += "\nnote: protected (DRM) audio is disabled while sAPO is installed";
     return 0;
 }
 
@@ -617,6 +627,8 @@ int runCliCommand(int argc, char** argv) {
         const std::string argument = argv[i];
         if (argument == "--no-restart") {
             restart = false;
+        } else if (argument == "--elevated") {
+            continue; // appended by Elevation::relaunchElevated
         } else if (device.empty()) {
             device = argument;
         } else {

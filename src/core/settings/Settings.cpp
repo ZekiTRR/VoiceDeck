@@ -31,6 +31,8 @@ bool Settings::load(const std::filesystem::path& file) {
         captureDevice = j.value("captureDevice", "");
         playbackDevice = j.value("playbackDevice", "");
         monitorDevice = j.value("monitorDevice", "");
+        outputMode = j.value("outputMode", "cable");
+        if (outputMode != "cable" && outputMode != "apo") outputMode = "cable";
         bypass = j.value("bypass", true);
         ducking = j.value("ducking", false);
         ambientEnabled = j.value("ambientEnabled", true);
@@ -61,6 +63,7 @@ bool Settings::save(const std::filesystem::path& file) const {
     j["captureDevice"] = captureDevice;
     j["playbackDevice"] = playbackDevice;
     j["monitorDevice"] = monitorDevice;
+    j["outputMode"] = outputMode;
     j["bypass"] = bypass;
     j["ducking"] = ducking;
     j["ambientEnabled"] = ambientEnabled;

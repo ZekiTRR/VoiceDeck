@@ -226,8 +226,14 @@
             <h3 class="panel-title">Маршрут</h3>
             <div class="row"><span>Микрофон</span><select id="capSelect"></select></div>
             <div class="row"><span>Выход (вирт. кабель)</span><select id="playSelect"></select></div>
+            <div class="row"><span>Режим вывода</span>
+              <select id="outputMode">
+                <option value="cable">Виртуальный кабель</option>
+                <option value="apo">Прямой микрофон (sAPO)</option>
+              </select></div>
             <button class="btn primary" id="applyRoute">Применить</button>
             <div class="note" id="routeNote"></div>
+            <div class="note" id="outputNote"></div>
           </div>
           <div class="panel">
             <h3 class="panel-title">Оригинальный выход</h3>

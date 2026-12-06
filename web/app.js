@@ -1420,6 +1420,10 @@ function renderSettings(){
     ? "Приложение сейчас запущено от имени администратора."
     : "При включении «от имени админа» приложение перезапустится с запросом UAC. Настройка действует при каждом запуске.";
   $("routeNote").textContent=d.running?`${d.capture[d.curCapture]?.name||"?"} → ${d.playback[d.curPlayback]?.name||"?"}`:"не запущено";
+  if(S.outputMode!==undefined&&document.activeElement!==$("outputMode"))$("outputMode").value=S.outputMode;
+  $("outputNote").textContent=S.outputMode==="apo"
+    ? (S.apoRunning?"sAPO активен: голос и звуки идут в микрофон.":"Ожидание sAPO: установите APO и включите микрофон.")
+    : "Звук идёт в виртуальный кабель; выберите его вход в Discord/OBS.";
 }
 
 // Meters
@@ -1570,6 +1574,8 @@ $("uiLanguage").addEventListener("change",e=>{
 });
 $("latencyMode").addEventListener("change",e=>{send({cmd:"setLatencyMode",mode:+e.target.value});
   toast("Задержка изменена");settingsRenderedOnce=false;});
+$("outputMode").addEventListener("change",e=>{send({cmd:"setOutputMode",mode:e.target.value});
+  toast("Режим вывода изменён");settingsRenderedOnce=false;});
 $("origSelect").addEventListener("change",e=>{
   if(!settingsRenderedOnce)return;
   send({cmd:"monitorOutput",idx:+e.target.value});
