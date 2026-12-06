@@ -1419,11 +1419,17 @@ function renderSettings(){
   $("runNote").textContent=S.elevated
     ? "Приложение сейчас запущено от имени администратора."
     : "При включении «от имени админа» приложение перезапустится с запросом UAC. Настройка действует при каждом запуске.";
-  $("routeNote").textContent=d.running?`${d.capture[d.curCapture]?.name||"?"} → ${d.playback[d.curPlayback]?.name||"?"}`:"не запущено";
+  $("routeNote").textContent=d.running
+    ? (S.outputMode==="apo"
+        ? `${d.capture[d.curCapture]?.name||"?"} → прямой микрофон (sAPO)`
+        : `${d.capture[d.curCapture]?.name||"?"} → ${d.playback[d.curPlayback]?.name||"?"}`)
+    : "не запущено";
   if(S.outputMode!==undefined&&document.activeElement!==$("outputMode"))$("outputMode").value=S.outputMode;
   $("playSelect").disabled=S.outputMode==="apo";
   $("outputNote").textContent=S.outputMode==="apo"
-    ? (S.apoRunning?"sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен.":"Ожидание sAPO: установите APO и включите микрофон.")
+    ? (S.apoRunning
+        ? "sAPO активен: голос и звуки идут в микрофон. Защищённый DRM-звук недоступен. Смена микрофона требует повторной установки APO (--apo install)."
+        : "Ожидание sAPO: установите APO и включите микрофон. Смена микрофона требует повторной установки APO (--apo install).")
     : "Звук идёт в виртуальный кабель; выберите его вход в Discord/OBS.";
 }
 

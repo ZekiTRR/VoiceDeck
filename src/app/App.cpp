@@ -1035,7 +1035,9 @@ void App::selectDevices(std::size_t captureIdx, std::size_t playbackIdx) {
         // The injection endpoint is fixed at install time: remember the
         // selection but never start the cable devices in sAPO mode.
         const auto& caps = engine.captureDevices();
+        const auto& plays = engine.playbackDevices();
         if (captureIdx < caps.size()) settings.captureDevice = caps[captureIdx].name;
+        if (playbackIdx < plays.size()) settings.playbackDevice = plays[playbackIdx].name;
         settings.save(settingsFile);
         log::info("device selection saved (sAPO uses the installed endpoint)");
         return;
@@ -1755,8 +1757,22 @@ nlohmann::json App::statusJson() const {
         playsArr.push_back({{"idx", i}, {"name", plays[i].name}, {"def", plays[i].isDefault}});
     devices["capture"] = std::move(capsArr);
     devices["playback"] = std::move(playsArr);
-    devices["curCapture"] = engine.currentCaptureIdx();
-    devices["curPlayback"] = engine.currentPlaybackIdx();
+
+    std::size_t curCapture = engine.currentCaptureIdx();
+    std::size_t curPlayback = engine.currentPlaybackIdx();
+    if (settings.outputMode == "apo") {
+        // The cable devices are stopped in sAPO mode. Report the persisted
+        // selection instead of -1, otherwise the UI snaps back to the first
+        // device after every save.
+        curCapture = SIZE_MAX;
+        for (std::size_t i = 0; i < caps.size(); ++i)
+            if (caps[i].name == settings.captureDevice) { curCapture = i; break; }
+        curPlayback = SIZE_MAX;
+        for (std::size_t i = 0; i < plays.size(); ++i)
+            if (plays[i].name == settings.playbackDevice) { curPlayback = i; break; }
+    }
+    devices["curCapture"] = curCapture;
+    devices["curPlayback"] = curPlayback;
     // currentMonitorIdx() is size_t(-1) when the monitor is off — serializing
     // that as a huge unsigned value makes the UI checkbox look "on".
     devices["curMonitor"] = engine.monitorRunning() ? int(engine.currentMonitorIdx()) : -1;
