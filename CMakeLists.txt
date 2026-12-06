@@ -123,3 +123,46 @@ if(MSVC)
                                 third_party/daisysp/Control/phasor.cpp
                                 PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
+
+# ---- optional sAPO DLL (Direct Mic Injection) --------------------------
+# Requires the WDK headers and audiobaseprocessingobject.lib. Off by default
+# so a normal Windows SDK build of the app keeps working. See docs/apo/PLAN.md.
+option(VOICEDECK_ENABLE_APO "Build the VoiceDeck sAPO (Direct Mic Injection)" OFF)
+
+if(VOICEDECK_ENABLE_APO)
+    add_library(voicedeck_apo SHARED
+        src/apo/ApoGuids.cpp
+        src/apo/ApoFactory.cpp
+        src/apo/VoicedeckApo.cpp
+        src/apo/VoicedeckApo.def
+    )
+    set_target_properties(voicedeck_apo PROPERTIES OUTPUT_NAME VoicedeckAPO)
+
+    target_include_directories(voicedeck_apo PRIVATE src)
+    target_compile_definitions(voicedeck_apo PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+        _WIN32_WINNT=0x0A00
+        NTDDI_VERSION=0x0A00000A)
+
+    if(MSVC)
+        target_compile_options(voicedeck_apo PRIVATE /W3 /permissive- /EHsc /MP)
+        # The APO is loaded into audiodg.exe: do not depend on the VC runtime.
+        set_property(TARGET voicedeck_apo PROPERTY MSVC_RUNTIME_LIBRARY
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+
+    target_link_libraries(voicedeck_apo PRIVATE
+        audiobaseprocessingobject
+        audiomediatypecrt
+        advapi32
+        ole32
+        uuid)
+
+    # Loads the DLL without registering it and creates one APO instance.
+    add_executable(apo_smoke tools/apo-smoke/apo_smoke.cpp)
+    target_compile_definitions(apo_smoke PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(apo_smoke PRIVATE ole32 uuid)
+endif()
