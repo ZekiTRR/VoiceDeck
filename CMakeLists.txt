@@ -38,6 +38,8 @@ add_executable(voicedeck WIN32
     src/app/App.cpp
     src/ui/UiApp.cpp
     src/core/engine/AudioEngine.cpp
+    src/ipc/ApoClient.cpp
+    src/ipc/SharedSession.cpp
     src/core/capture/ProcessAudioCapture.cpp
     src/core/capture/AppAudioCaptureManager.cpp
     src/core/dsp/VoiceProcessor.cpp
@@ -126,11 +128,27 @@ if(MSVC)
 endif()
 
 # ---- shared-memory IPC smoke test ---------------------------------------
-# Validates the SPSC ring over a section mapped twice at different addresses.
-add_executable(ipc_smoke tools/ipc-smoke/ipc_smoke.cpp)
+# Validates the SPSC ring over a section mapped twice at different addresses
+# and the SharedSession/ApoClient wake protocol.
+add_executable(ipc_smoke
+    tools/ipc-smoke/ipc_smoke.cpp
+    src/ipc/ApoClient.cpp
+    src/ipc/SharedSession.cpp)
 target_include_directories(ipc_smoke PRIVATE src)
 target_compile_definitions(ipc_smoke PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(ipc_smoke PRIVATE advapi32)
+
+# ---- manual sAPO injection check ----------------------------------------
+# Attaches to the live session and injects a sine tone into the soundboard.
+add_executable(apo_tone
+    tools/apo-tone/apo_tone.cpp
+    src/ipc/ApoClient.cpp
+    src/ipc/SharedSession.cpp)
+target_include_directories(apo_tone PRIVATE src)
+target_compile_definitions(apo_tone PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(apo_tone PRIVATE advapi32)
 
 # ---- optional sAPO DLL (Direct Mic Injection) --------------------------
 # Requires the WDK headers and audiobaseprocessingobject.lib. Off by default
@@ -142,6 +160,7 @@ if(VOICEDECK_ENABLE_APO)
         src/apo/ApoGuids.cpp
         src/apo/ApoFactory.cpp
         src/apo/VoicedeckApo.cpp
+        src/ipc/SharedSession.cpp
         src/apo/VoicedeckApo.def
     )
     set_target_properties(voicedeck_apo PROPERTIES OUTPUT_NAME VoicedeckAPO)
@@ -172,5 +191,5 @@ if(VOICEDECK_ENABLE_APO)
     add_executable(apo_smoke tools/apo-smoke/apo_smoke.cpp)
     target_compile_definitions(apo_smoke PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(apo_smoke PRIVATE ole32 uuid)
+    target_link_libraries(apo_smoke PRIVATE audiomediatypecrt ole32 uuid)
 endif()

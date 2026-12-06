@@ -3,19 +3,24 @@
 #include <audioenginebaseapo.h>
 #include <baseaudioprocessingobject.h>
 
+#include "ipc/SharedRing.hpp"
+#include "ipc/SharedSession.hpp"
+
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
-// Minimal VoiceDeck sAPO: a real-time safe float32 passthrough.
+// VoiceDeck sAPO.
 //
-// It intentionally accepts IEEE float only. For any other format the APO
-// returns S_FALSE with a suggested float format, and the Windows Audio Engine
-// inserts its own format converter around us. This keeps the DLL free of
-// PCM16/PCM24 bit arithmetic.
+// It only accepts IEEE float32: the Windows Audio Engine inserts its own format
+// converter around us for everything else. APOProcess runs on audiodg's
+// real-time thread and must never allocate, lock, touch the registry or throw.
 //
-// The shared-memory injection loop is added on top of this object in phase 2;
-// APOProcess must stay allocation/lock/syscall free except for the bounded
-// worker wake-up described in docs/apo/PLAN.md.
+// Data flow inside APOProcess:
+//   input mic --write--> rawMic ring (Voicedeck worker)
+//   processedVoice ring --blend--> output (replaces the raw mic when wet)
+//   soundboard ring --add-------> output
+// The worker is woken through a named event only while it is blocked on it.
 class VoicedeckApo final : public CBaseAudioProcessingObject {
 public:
     explicit VoicedeckApo(HRESULT* hr);
@@ -45,7 +50,29 @@ public:
                                  APO_CONNECTION_PROPERTY** ppOutputConnections) override;
 
 private:
+    static float approach(float value, float target, float step) noexcept;
+
+    void applyVoice(float* out, UINT32 frames) noexcept;
+    void applySoundboard(float* out, UINT32 frames) noexcept;
+
     std::atomic<ULONG> refs_{1};
     UINT32 samplesPerFrame_ = 0;
+
+    // sAPO bridge. Rings are optional: without a session the APO stays a
+    // transparent passthrough.
+    vd::ipc::SharedSession session_;
+    std::optional<vd::ipc::RingProducer> rawRing_;
+    std::optional<vd::ipc::RingConsumer> voiceRing_;
+    std::optional<vd::ipc::RingConsumer> soundboardRing_;
+
+    UINT32 sampleRate_ = 0;
+    float wetGain_ = 0.0f;
+    float wetStep_ = 0.0f;
+    float soundboardGain_ = 0.0f;
+    float soundboardStep_ = 0.0f;
+    std::uint32_t lastWorkerHeartbeat_ = 0;
+    std::uint64_t framesSinceHeartbeat_ = 0;
+    bool bypass_ = true;
+
     std::atomic<std::uint64_t> processCalls_{0};
 };

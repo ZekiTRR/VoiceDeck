@@ -80,7 +80,6 @@ struct alignas(64) ControlBlock {
     std::atomic<uint32_t> bypassGen{0};
     std::atomic<uint32_t> apoStatus{0};
     RingControl rawMic;                   // APO -> worker
-    RingControl logRing;                  // APOProcess only: single writer
 
     // ------------------------------------------------------------------
     // Worker-owned (Voicedeck.exe)

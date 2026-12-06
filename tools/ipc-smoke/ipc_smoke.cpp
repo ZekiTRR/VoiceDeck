@@ -1,8 +1,11 @@
-// Exercises the shared-memory SPSC ring across two different mapping bases
-// (the same situation as audiodg.exe and Voicedeck.exe mapping one section at
-// different addresses). The producer writes a deterministic pattern, the
-// consumer validates every sample bit-exactly.
+// Exercises the sAPO IPC layer without audiodg:
+//   1. SPSC ring across two different mapping bases (offset addressing).
+//   2. SharedSession create/open + ApoClient wake protocol.
+// The producer writes a deterministic pattern, the consumer validates every
+// sample bit-exactly.
+#include "ipc/ApoClient.hpp"
 #include "ipc/SharedRing.hpp"
+#include "ipc/SharedSession.hpp"
 
 #include <windows.h>
 
@@ -31,16 +34,21 @@ bool sameBits(float a, float b) {
     return std::memcmp(&a, &b, sizeof(float)) == 0;
 }
 
-} // namespace
+bool matchesPattern(const float* data, std::size_t count, std::size_t base) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!sameBits(data[i], pattern(base + i))) return false;
+    }
+    return true;
+}
 
-int wmain() {
+bool testRing() {
     const std::wstring name =
         L"Local\\VoiceDeck_IpcSmoke_" + std::to_wstring(GetCurrentProcessId());
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                        0, kMappingBytes, name.c_str());
     if (!mapping) {
         wprintf(L"CreateFileMapping failed: %lu\n", GetLastError());
-        return 1;
+        return false;
     }
 
     // Two views of the same section: different base addresses, like two
@@ -49,7 +57,7 @@ int wmain() {
     BYTE* viewB = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
     if (!viewA || !viewB) {
         wprintf(L"MapViewOfFile failed: %lu\n", GetLastError());
-        return 1;
+        return false;
     }
 
     auto* control = new (viewA) vd::ipc::RingControl{};
@@ -58,7 +66,7 @@ int wmain() {
 
     if (!vd::ipc::validateRing(*control, kMappingBytes)) {
         wprintf(L"validateRing rejected a valid ring\n");
-        return 1;
+        return false;
     }
 
     std::atomic<bool> producerDone{false};
@@ -71,10 +79,10 @@ int wmain() {
         std::size_t index = 0;
         while (index < kTotalSamples) {
             float chunk[777];
-            const std::size_t count = std::min<std::size_t>(1 + (index * 31) % 777,
-                                                            kTotalSamples - index);
+            const std::size_t count =
+                std::min<std::size_t>(1 + (index * 31) % 777, kTotalSamples - index);
             for (std::size_t i = 0; i < count; ++i) chunk[i] = pattern(index + i);
-            index += ring.write(chunk, count); // overwrite-safe: retries the rest
+            index += ring.write(chunk, count); // retries whatever did not fit
         }
         produced = index;
         producerDone.store(true, std::memory_order_release);
@@ -85,11 +93,12 @@ int wmain() {
         float chunk[1024];
         while (!producerDone.load(std::memory_order_acquire) || ring.available() > 0) {
             const std::size_t got = ring.read(chunk, sizeof(chunk) / sizeof(chunk[0]));
-            for (std::size_t i = 0; i < got; ++i) {
-                if (!sameBits(chunk[i], pattern(consumed + i))) dataOk = false;
+            if (got) {
+                if (!matchesPattern(chunk, got, consumed)) dataOk = false;
+                consumed += got;
+            } else {
+                std::this_thread::yield();
             }
-            consumed += got;
-            if (!got) std::this_thread::yield();
         }
     });
 
@@ -101,9 +110,89 @@ int wmain() {
     CloseHandle(mapping);
 
     if (!dataOk || produced != kTotalSamples || consumed != kTotalSamples) {
-        wprintf(L"FAIL: produced=%zu consumed=%zu dataOk=%d\n", produced, consumed, int(dataOk));
-        return 1;
+        wprintf(L"ring FAIL: produced=%zu consumed=%zu dataOk=%d\n", produced,
+                consumed, int(dataOk));
+        return false;
     }
     wprintf(L"OK: %zu samples through a shared-memory SPSC ring\n", consumed);
-    return 0;
+    return true;
+}
+
+bool testSession() {
+    const std::wstring suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring control = L"Local\\VoiceDeck_SessionSmoke_ctl_" + suffix;
+    const std::wstring event = L"Local\\VoiceDeck_SessionSmoke_evt_" + suffix;
+    const std::wstring owner = L"Local\\VoiceDeck_SessionSmoke_own_" + suffix;
+    const vd::ipc::SessionNames names{control.c_str(), event.c_str(), owner.c_str()};
+
+    vd::ipc::SessionConfig config;
+    config.sampleRate = 48000;
+    config.channels = 2;
+
+    std::wstring error;
+    vd::ipc::SharedSession creator;
+    if (!creator.create(config, names, error)) {
+        wprintf(L"session create failed: %ls\n", error.c_str());
+        return false;
+    }
+
+    vd::ipc::SharedSession opener;
+    if (!opener.open(names, error)) {
+        wprintf(L"session open failed: %ls\n", error.c_str());
+        return false;
+    }
+
+    vd::ipc::FormatDesc format{};
+    if (!opener.readFormat(format) || format.sampleRate != 48000 ||
+        format.channels != 2) {
+        wprintf(L"session format mismatch\n");
+        return false;
+    }
+
+    vd::ipc::ApoClient client(opener);
+    if (!client.attach(error)) {
+        wprintf(L"client attach failed: %ls\n", error.c_str());
+        return false;
+    }
+    client.markRunning();
+
+    vd::ipc::RingProducer raw(creator.control().rawMic, creator.audioBase());
+    vd::ipc::RingConsumer voice(creator.control().processedVoice, creator.audioBase());
+
+    float data[256];
+    for (std::size_t i = 0; i < 256; ++i) data[i] = pattern(i);
+
+    if (raw.write(data, 256) != 256 || !client.waitForData(0)) {
+        wprintf(L"wake protocol failed\n");
+        return false;
+    }
+
+    float received[256];
+    if (client.readRaw(received, 256) != 256 ||
+        !matchesPattern(received, 256, 0)) {
+        wprintf(L"raw ring mismatch\n");
+        return false;
+    }
+
+    if (client.writeVoice(data, 256) != 256) {
+        wprintf(L"voice ring write failed\n");
+        return false;
+    }
+    float back[256];
+    if (voice.read(back, 256) != 256 || !matchesPattern(back, 256, 0)) {
+        wprintf(L"voice ring mismatch\n");
+        return false;
+    }
+
+    client.detach();
+    opener.close();
+    creator.close();
+    wprintf(L"OK: SharedSession + ApoClient wake protocol\n");
+    return true;
+}
+
+} // namespace
+
+int wmain() {
+    return testRing() && testSession() ? 0 : 1;
 }
